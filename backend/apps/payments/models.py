@@ -31,6 +31,15 @@ class PaymentRequest(models.Model):
     # M-Pesa Request Details
     phone_number = models.CharField(max_length=15)
     amount = models.DecimalField(max_digits=10, decimal_places=2)
+    # A plan switch is charged only the top-up (billing.services.
+    # quote_plan_purchase): `amount` is then plan.price minus the unused
+    # value left on the plan being switched away from. The quote is kept so
+    # the callback can honour it even though that credit has shrunk a
+    # little by the time the customer approves the prompt.
+    switch_from_plan = models.ForeignKey(
+        BillingPlan, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    switch_credit = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     account_reference = models.CharField(max_length=100)
     transaction_desc = models.CharField(max_length=100)
     

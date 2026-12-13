@@ -88,9 +88,9 @@ def usage_summary(customer):
     if current:
         plan_totals = {
             'plan_name': current.plan.name,
-            'start_date': current.start_date,
+            'start_date': current.usage_since or current.start_date,
             'expiry_date': current.expiry_date,
             'data_limit_gb': current.plan.data_limit_gb,
-            **split(records.filter(subscription=current)),
+            **split(records.filter(subscription=current).current_period()),
         }
     return {'totals': split(records), 'plan_totals': plan_totals}

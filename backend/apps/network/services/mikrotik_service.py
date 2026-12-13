@@ -3,6 +3,7 @@ MikroTik RouterOS API Service
 Handles PPPoE and Hotspot user management via MikroTik API
 """
 
+import ipaddress
 import logging
 import re
 from routeros_api import RouterOsApiPool
@@ -118,6 +119,32 @@ class _TimedApiPool(RouterOsApiPool):
             self.socket_timeout = settings.MIKROTIK_READ_TIMEOUT
         self.socket.settimeout(settings.MIKROTIK_READ_TIMEOUT)
         return api
+
+
+def list_router_files(api, extra=()):
+    """
+    [{'id', 'name'}] for every file on the router. A plain print of
+    /file also returns the CONTENTS of small files, and the hotspot
+    folder holds images: the API library decodes every reply as UTF-8,
+    so one PNG broke the whole read ("'utf-8' codec can't decode byte
+    0x89"). So only .id and name are asked for; if a RouterOS version
+    sends more anyway, the list is read as raw bytes and only the names
+    decoded.
+    """
+    props = ('name', *extra)
+    try:
+        rows = api.get_resource('/file').call('print', {'.proplist': ','.join(('.id', *props))})
+        return [{'id': r.get('id'), **{p: r.get(p) or '' for p in props}} for r in rows if r.get('id')]
+    except UnicodeDecodeError:
+        pass
+    text = lambda v: v.decode('utf-8', 'replace') if isinstance(v, (bytes, bytearray)) else (v or '')
+    out = []
+    for row in api.get_binary_resource('/file').get():
+        row = {text(k): v for k, v in row.items()}
+        if row.get('id'):
+            out.append({'id': text(row['id']), **{p: text(row.get(p)) for p in props}})
+    return out
+
 
 
 class MikroTikService:
@@ -498,6 +525,61 @@ class MikroTikService:
             logger.error(f"Failed to refresh hotspot sessions: {str(e)}")
             return {'success': False, 'error': str(e)}
 
+    def get_hotspot_servers(self):
+        """Read-only: the router's hotspot servers (name, interface), for
+        naming hotspot spots (see network.HotspotLocation)."""
+        try:
+            connection = self._get_connection()
+            rows = [r for r in connection.get_api().get_resource('/ip/hotspot').get() if r.get('id')]
+            connection.disconnect()
+            return {'success': True, 'servers': [
+                {'name': r.get('name') or '', 'interface': r.get('interface') or '',
+                 'disabled': str(r.get('disabled', 'false')).lower() in ('true', 'yes')}
+                for r in rows
+            ]}
+        except Exception as e:
+            return {'success': False, 'error': str(e)}
+
+    def refresh_pppoe_sessions(self, profile_names):
+        """
+        PPPoE twin of refresh_hotspot_sessions: a session's dynamic queue
+        (<pppoe-user>) is built from its profile's rate-limit when it
+        connects and never updated, so editing a plan's speed -- its own,
+        its FUP or its daily-FUP speed -- left everyone already connected
+        on the old one until they happened to redial. Drops only sessions
+        whose secret is on one of `profile_names` (this plan's profiles,
+        so editing one plan never kicks another plan's customers) AND whose
+        running queue differs from that profile's rate; the client redials
+        within seconds onto the new speed. Sessions with no queue (profile
+        without a rate-limit) are left alone.
+        """
+        try:
+            connection = self._get_connection()
+            api = connection.get_api()
+            wanted = set(profile_names)
+            profiles = {p.get('name'): p.get('rate-limit') for p in api.get_resource('/ppp/profile').get()
+                        if p.get('name') in wanted}
+            secrets = {s.get('name'): s.get('profile') for s in api.get_resource('/ppp/secret').get()
+                       if s.get('id') and s.get('profile') in profiles}
+            queues = {q.get('name'): q.get('max-limit') for q in api.get_resource('/queue/simple').get()}
+            active = api.get_resource('/ppp/active')
+
+            refreshed = []
+            for session in [s for s in active.get() if s.get('id')]:
+                user = session.get('name')
+                if user not in secrets:
+                    continue
+                expected = self._parse_rate_pair(profiles.get(secrets[user]))
+                actual = self._parse_rate_pair(queues.get(f'<pppoe-{user}>'))
+                if expected and actual and expected != actual:
+                    active.remove(id=session['id'])
+                    refreshed.append(user)
+            connection.disconnect()
+            return {'success': True, 'refreshed': refreshed}
+        except Exception as e:
+            logger.error(f"Failed to refresh PPPoE sessions: {str(e)}")
+            return {'success': False, 'error': str(e)}
+
     # Simple Queue Management (Static IP customers -- no PPPoE/Hotspot auth,
     # just a bandwidth cap tied to their fixed address)
 
@@ -707,6 +789,15 @@ class MikroTikService:
             connection = self._get_connection()
             api = connection.get_api()
             walled_garden = api.get_resource('/ip/hotspot/walled-garden')
+            # Entries of ours with a path or scheme in dst-host (e.g.
+            # 'portal.example.net/portal') never match anything -- RouterOS
+            # compares dst-host to the bare host name -- so they only hide
+            # the fact that the portal isn't actually allowed. Only rows with
+            # our comment are touched, never an admin's own.
+            if comment:
+                for row in [r for r in walled_garden.get(comment=comment) if r.get('id')]:
+                    if '/' in (row.get('dst-host') or ''):
+                        walled_garden.remove(id=row['id'])
             params = {'dst-host': dst_host}
             existing = walled_garden.get(**params)
             # Check if truly exists
@@ -755,15 +846,30 @@ class MikroTikService:
             return {'success': False, 'error': str(e)}
 
     def add_interface_address(self, address, interface, comment=''):
-        """address is CIDR form e.g. '10.5.50.1/24'"""
+        """address is CIDR form e.g. '10.5.50.1/24'. With a comment, an
+        earlier address of ours (same comment) on the interface is changed
+        rather than kept beside the new one: a router moved to a bigger
+        hotspot network (10.5.50.1/24 -> 10.5.48.1/22) otherwise had both,
+        overlapping."""
         try:
             connection = self._get_connection()
             api = connection.get_api()
             ip_address = api.get_resource('/ip/address')
             existing = ip_address.get(interface=interface)
             existing = [a for a in existing if a.get('id')]
-            same_network = [a for a in existing if a.get('address', '').split('/')[0] == address.split('/')[0]]
-            if same_network:
+            if any(a.get('address') == address for a in existing):
+                connection.disconnect()
+                return {'success': True}
+            ours = [a for a in existing if comment and a.get('comment') == comment]
+            if ours:
+                ip_address.set(id=ours[0]['id'], address=address)
+                for extra in ours[1:]:
+                    ip_address.remove(id=extra['id'])
+                connection.disconnect()
+                return {'success': True}
+            same_ip = [a for a in existing if a.get('address', '').split('/')[0] == address.split('/')[0]]
+            if same_ip:
+                ip_address.set(id=same_ip[0]['id'], address=address)
                 connection.disconnect()
                 return {'success': True}
             ip_address.add(address=address, interface=interface, comment=comment)
@@ -817,6 +923,18 @@ class MikroTikService:
                 dhcp_network.set(id=existing[0]['id'], **params)
             else:
                 dhcp_network.add(address=subnet, **params)
+            # Entries for a network this one now covers (or that covers it)
+            # are a previous size of it: leases there would get the old
+            # gateway. E.g. 10.5.50.0/24 once the hotspot is 10.5.48.0/22.
+            import ipaddress
+            new = ipaddress.ip_network(subnet, strict=False)
+            for row in [n for n in dhcp_network.get() if n.get('id')]:
+                try:
+                    other = ipaddress.ip_network(row.get('address') or '', strict=False)
+                except ValueError:
+                    continue
+                if other != new and other.overlaps(new):
+                    dhcp_network.remove(id=row['id'])
             connection.disconnect()
             return {'success': True}
         except Exception as e:
@@ -906,10 +1024,13 @@ class MikroTikService:
         except Exception as e:
             return {'success': False, 'error': str(e)}
 
-    def set_bridge_port(self, interface, bridge):
+    def set_bridge_port(self, interface, bridge, comment=None):
         """
         Enslave `interface` to `bridge`, moving it off whatever bridge it
-        currently belongs to (if any). Idempotent.
+        currently belongs to (if any). Idempotent. `comment` replaces the
+        port's comment -- a port moved off another bridge otherwise keeps
+        that bridge's (Provision's hotspot ports came out labelled
+        "Management (port)" after a factory reset).
         """
         try:
             connection = self._get_connection()
@@ -917,11 +1038,17 @@ class MikroTikService:
             bridge_port = api.get_resource('/interface/bridge/port')
             existing = bridge_port.get(interface=interface)
             existing = [p for p in existing if p.get('id')]
+            extra = {'comment': comment} if comment is not None else {}
             if existing:
+                changes = {}
                 if existing[0].get('bridge') != bridge:
-                    bridge_port.set(id=existing[0]['id'], bridge=bridge)
+                    changes['bridge'] = bridge
+                if comment is not None and (existing[0].get('comment') or '') != comment:
+                    changes['comment'] = comment
+                if changes:
+                    bridge_port.set(id=existing[0]['id'], **changes)
             else:
-                bridge_port.add(interface=interface, bridge=bridge)
+                bridge_port.add(interface=interface, bridge=bridge, **extra)
             connection.disconnect()
             return {'success': True}
         except Exception as e:
@@ -1068,6 +1195,7 @@ class MikroTikService:
                     'username': s.get('user'),
                     'address': s.get('address'),
                     'mac_address': s.get('mac-address'),
+                    'hotspot_server': s.get('server') or '',
                     'uptime': s.get('uptime'),
                     'upload_bytes': int(s.get('bytes-in', 0) or 0),
                     'download_bytes': int(s.get('bytes-out', 0) or 0),
@@ -1164,7 +1292,16 @@ class MikroTikService:
             params = {'chain': 'srcnat', 'src-address': src_address, 'action': 'masquerade'}
             existing = nat.get(**params)
             existing = [n for n in existing if n.get('id')]
-            if not existing:
+            ours = [n for n in nat.get() if n.get('id') and comment and n.get('comment') == comment
+                    and n.get('src-address') != src_address]
+            if existing:
+                for stale in ours:  # our rule for a previous size of the network
+                    nat.remove(id=stale['id'])
+            elif ours:
+                nat.set(id=ours[0]['id'], **{'src-address': src_address})
+                for stale in ours[1:]:
+                    nat.remove(id=stale['id'])
+            else:
                 nat.add(comment=comment, **params)
             connection.disconnect()
             return {'success': True}
@@ -1483,6 +1620,364 @@ class MikroTikService:
         except Exception as e:
             return {'success': False, 'error': str(e)}
 
+    # --- Renewal portal for expired PPPoE customers (see network/services/renew_portal.py) ---
+
+    def apply_expired_portal(self, *, subnet, local_address, dns_servers, rate_limit, proxy_port, portal_hosts,
+                             fallback_url, comment_prefix, profile_name, address_list, portal_list,
+                             passthrough_hosts=()):
+        """
+        Router-side setup (re-runnable; objects are found by comment or name
+        and updated in place):
+
+        - PPP profile `profile_name`: what an expired secret is moved onto.
+          Its address-list puts every such session in `address_list`.
+        - `portal_list`: the portal's host name(s) and addresses (see
+          renew_portal.portal_entries).
+        - NAT: masquerade for the parked subnet (so it can reach the portal
+          and DNS), and plain HTTP from parked clients to anywhere but the
+          portal redirected into the web proxy.
+        - Firewall: parked clients may reach DNS and the portal only;
+          other TCP is reset (so HTTPS fails fast instead of hanging) and
+          the rest dropped. The proxy port is opened to parked clients and
+          closed to everyone else -- without that guard, enabling the proxy
+          would make the router an open proxy on its WAN.
+        - Web proxy: enabled (without caching) if it isn't already; if an
+          admin already runs it, their port is kept and used.
+        - Proxy access "fallback": any parked address without its own rule
+          is sent to `fallback_url` (the renewal page's sign-in).
+        - Proxy access "allow" rules, above every redirect, for the portal's
+          host name(s) and `passthrough_hosts`.
+        - DNS from parked clients is answered by this router, and they may
+          ping out (see the comments below for why both matter).
+
+        Returns {'success', 'report', 'proxy_port'}.
+        """
+        try:
+            connection = self._get_connection()
+            api = connection.get_api()
+            report = []
+
+            # PPP profile (matched by name: secrets reference it by name).
+            profiles = api.get_resource('/ppp/profile')
+            fields = {'local-address': local_address, 'address-list': address_list, 'rate-limit': rate_limit,
+                      'comment': f'{comment_prefix} (Profile)'}
+            if dns_servers:
+                fields['dns-server'] = dns_servers
+            existing = [p for p in profiles.get(name=profile_name) if p.get('id')]
+            if existing:
+                profiles.set(id=existing[0]['id'], **fields)
+            else:
+                profiles.add(name=profile_name, **fields)
+            report.append(f'PPP profile {profile_name} ({rate_limit}, list {address_list})')
+
+            self._sync_portal_list(api, portal_list, portal_hosts, comment_prefix)
+            report.append(f"portal reachable: {', '.join(portal_hosts)}")
+
+            # Web proxy.
+            proxy = api.get_resource('/ip/proxy')
+            current = (proxy.get() or [{}])[0]
+            # "Ours" = we turned it on (or it's on our port, i.e. a re-run).
+            # Someone else's proxy keeps its own access control: our guard
+            # rule would cut off whoever already uses it.
+            ours = True
+            if str(current.get('enabled', 'false')).lower() in ('true', 'yes'):
+                port = int(str(current.get('port') or proxy_port).split(',')[0])
+                ours = port == proxy_port
+                if not ours:
+                    report.append(f'web proxy already enabled on port {port}; using it as it is (its own access '
+                                  'rules decide who else may use it)')
+            else:
+                proxy.set(enabled='yes', port=str(proxy_port), **{'max-cache-size': 'none'})
+                port = proxy_port
+                report.append(f'web proxy enabled on port {port} (no caching)')
+
+            access = api.get_resource('/ip/proxy/access')
+            fallback_comment = f'{comment_prefix} (Fallback)'
+            self._proxy_redirect_upsert(access, fallback_comment, subnet, fallback_url)
+
+            # A request for the portal itself must never be redirected. It
+            # normally bypasses the proxy (its address is in `portal_list`),
+            # but when the client was handed a portal address the list
+            # doesn't have, it landed here and the customer's own rule sent
+            # it back to the portal: a redirect loop, which the phone shows
+            # as "can't connect". Matched by Host header, so it works
+            # whatever address the name resolved to. Placed above all other
+            # rules (per-customer ones are inserted above the fallback, i.e.
+            # below these).
+            allow_hosts = []
+            for host in list(portal_hosts) + list(passthrough_hosts):
+                if host not in allow_hosts and not self._is_ip(host):
+                    allow_hosts.append(host)
+            for row in [r for r in access.get() if r.get('id')]:
+                if (row.get('comment') or '').startswith(f'{comment_prefix} (Allow'):
+                    access.remove(id=row['id'])
+            for host in reversed(allow_hosts):
+                rows = [r for r in access.get() if r.get('id')]
+                extra = {'place-before': rows[0]['id']} if rows else {}
+                access.add(comment=f'{comment_prefix} (Allow {host})', action='allow',
+                           **{'src-address': subnet, 'dst-host': host}, **extra)
+
+            # Parked clients' DNS is answered by this router, whichever
+            # server their own Wi-Fi router asks. The portal list is filled
+            # from this router's lookups, so the client then always connects
+            # to an address that list has; before, a client asking another
+            # resolver could get a different Cloudflare address and every
+            # HTTPS request to the portal was reset ("webpage not available"
+            # -- the "sometimes it works" part). Needs the router's resolver
+            # to answer remote requests: if it doesn't, it's turned on with
+            # a guard so only parked clients can use it (an open resolver on
+            # the WAN is a DDoS amplifier), and turned off again by
+            # remove_expired_portal.
+            dns = api.get_resource('/ip/dns')
+            dns_on = str((dns.get() or [{}])[0].get('allow-remote-requests', 'false')).lower() in ('true', 'yes')
+            filter_res = api.get_resource('/ip/firewall/filter')
+            dns_guard_comment = f'{comment_prefix} (DNS guard)'
+            dns_guard = not dns_on or any(r.get('id') for r in filter_res.get(comment=dns_guard_comment))
+            if not dns_on:
+                dns.set(**{'allow-remote-requests': 'yes'})
+                report.append('router DNS now answers remote requests (parked clients only; others dropped)')
+
+            # Rules are removed and re-added (not updated) so their ORDER is
+            # right: each is placed above the current first rule, so the
+            # list below is added bottom-up.
+            def rebuild(path, rules):
+                resource = api.get_resource(path)
+                for row in [r for r in resource.get() if r.get('id')]:
+                    if (row.get('comment') or '').startswith(comment_prefix):
+                        resource.remove(id=row['id'])
+                for rule in reversed(rules):
+                    rows = [r for r in resource.get() if r.get('id')]
+                    if rows:
+                        rule = {**rule, 'place-before': rows[0]['id']}
+                    resource.add(**rule)
+
+            c = lambda tag: f'{comment_prefix} ({tag})'
+            parked = {'src-address-list': address_list}
+            rebuild('/ip/firewall/nat', [
+                {'chain': 'dstnat', **parked, 'protocol': 'udp', 'dst-port': '53', 'action': 'redirect',
+                 'to-ports': '53', 'comment': c('DNS via router')},
+                {'chain': 'dstnat', **parked, 'protocol': 'tcp', 'dst-port': '53', 'action': 'redirect',
+                 'to-ports': '53', 'comment': c('DNS tcp via router')},
+                {'chain': 'dstnat', **parked, 'protocol': 'tcp', 'dst-port': '80',
+                 'dst-address-list': f'!{portal_list}', 'action': 'redirect', 'to-ports': str(port),
+                 'comment': c('Redirect HTTP')},
+                {'chain': 'srcnat', 'src-address': subnet, 'action': 'masquerade', 'comment': c('NAT')},
+            ])
+            rebuild('/ip/firewall/filter', [
+                {'chain': 'input', **parked, 'protocol': 'tcp', 'dst-port': str(port), 'action': 'accept',
+                 'comment': c('Proxy')},
+            ] + ([
+                {'chain': 'input', 'protocol': 'tcp', 'dst-port': str(port), 'action': 'drop',
+                 'comment': c('Proxy guard')},
+            ] if ours else []) + [
+                {'chain': 'input', **parked, 'protocol': 'udp', 'dst-port': '53', 'action': 'accept',
+                 'comment': c('DNS to router')},
+                {'chain': 'input', **parked, 'protocol': 'tcp', 'dst-port': '53', 'action': 'accept',
+                 'comment': c('DNS tcp to router')},
+            ] + ([
+                {'chain': 'input', 'protocol': 'udp', 'dst-port': '53', 'action': 'drop',
+                 'comment': dns_guard_comment},
+                {'chain': 'input', 'protocol': 'tcp', 'dst-port': '53', 'action': 'drop',
+                 'comment': c('DNS guard tcp')},
+            ] if dns_guard else []) + [
+                {'chain': 'forward', **parked, 'dst-address-list': portal_list, 'action': 'accept',
+                 'comment': c('Portal')},
+                # Many Wi-Fi routers (the customer's own, behind the PPPoE
+                # line) decide "the internet is down" from failed pings and
+                # then hijack every page with their own status page instead
+                # of letting the phone see our redirect. Echo only, and the
+                # line is rate-limited by the profile.
+                {'chain': 'forward', **parked, 'protocol': 'icmp', 'icmp-options': '8:0', 'action': 'accept',
+                 'comment': c('Ping')},
+                {'chain': 'forward', **parked, 'protocol': 'udp', 'dst-port': '53', 'action': 'accept',
+                 'comment': c('DNS')},
+                {'chain': 'forward', **parked, 'protocol': 'tcp', 'dst-port': '53', 'action': 'accept',
+                 'comment': c('DNS tcp')},
+                {'chain': 'forward', **parked, 'protocol': 'tcp', 'action': 'reject', 'reject-with': 'tcp-reset',
+                 'comment': c('Reset other TCP')},
+                {'chain': 'forward', **parked, 'action': 'drop', 'comment': c('Drop the rest')},
+            ])
+            report.append(f'firewall: parked clients reach DNS and the portal only; HTTP redirected via port {port}')
+            connection.disconnect()
+            return {'success': True, 'report': report, 'proxy_port': port}
+        except Exception as e:
+            return {'success': False, 'error': str(e)}
+
+    # How a proxy access rule says "send them to this URL" changed between
+    # RouterOS versions: v7 has action=redirect + action-data=<url>, v6 had
+    # action=deny + redirect-to=<url> (v7 rejects that with "unknown
+    # parameter redirect-to", v6 doesn't know action-data). Tried in that
+    # order; only an unknown-parameter/value error moves on to the next.
+    # The router puts "http://" in front of the value itself (a full URL
+    # came out as http://https://...), so the scheme is stripped here --
+    # the renewal page moves itself to https (see renew_portal.renew_url).
+    @staticmethod
+    def _is_ip(value):
+        try:
+            ipaddress.ip_address(value)
+            return True
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _no_scheme(url):
+        return re.sub(r'^https?://', '', url)
+
+    PROXY_REDIRECT_FORMS = (
+        lambda url: {'action': 'redirect', 'action-data': MikroTikService._no_scheme(url)},
+        lambda url: {'action': 'deny', 'redirect-to': MikroTikService._no_scheme(url)},
+    )
+
+    def _proxy_redirect_upsert(self, access, comment, src_address, url, place_before=None):
+        existing = [r for r in access.get(comment=comment) if r.get('id')]
+        last_error = None
+        for form in self.PROXY_REDIRECT_FORMS:
+            fields = {'src-address': src_address, **form(url)}
+            try:
+                if existing:
+                    access.set(id=existing[0]['id'], **fields)
+                else:
+                    extra = {'place-before': place_before} if place_before else {}
+                    access.add(comment=comment, **fields, **extra)
+                return
+            except Exception as e:
+                text = str(e).lower()
+                if 'unknown parameter' not in text and 'invalid value' not in text:
+                    raise
+                last_error = e
+        raise last_error
+
+    @staticmethod
+    def _sync_portal_list(api, portal_list, entries, comment_prefix):
+        """Make our tagged entries in `portal_list` exactly `entries`: missing
+        ones added, stale ones removed, unchanged ones left alone (so a
+        resync never briefly empties the list under a customer paying)."""
+        addr_list = api.get_resource('/ip/firewall/address-list')
+        rows = [r for r in addr_list.get(list=portal_list) if r.get('id')]
+        ours = {r.get('address'): r for r in rows if (r.get('comment') or '').startswith(comment_prefix)}
+        for address, row in ours.items():
+            if address not in entries:
+                addr_list.remove(id=row['id'])
+        # A list can't hold the same address twice, and the router adds its
+        # own (dynamic) entries for the addresses a host-name entry resolves
+        # to -- an address already there, from whoever, is already allowed.
+        present = {r.get('address') for r in rows}
+        for entry in entries:
+            if entry in present:
+                continue
+            try:
+                addr_list.add(list=portal_list, address=entry, comment=f'{comment_prefix} (Portal host)')
+            except Exception as e:
+                # Raced with the router's own resolver adding it meanwhile.
+                if 'already have such entry' not in str(e):
+                    raise
+
+    def sync_portal_list(self, portal_list, entries, comment_prefix):
+        try:
+            connection = self._get_connection()
+            self._sync_portal_list(connection.get_api(), portal_list, entries, comment_prefix)
+            connection.disconnect()
+            return {'success': True}
+        except Exception as e:
+            return {'success': False, 'error': str(e)}
+
+    def remove_expired_portal(self, *, comment_prefix, profile_name, proxy_port):
+        """Undo apply_expired_portal: removes exactly the objects it tagged,
+        turns the web proxy off again only if nothing else uses it (no other
+        access rules) and it's on our port, and deletes the profile only if
+        no secret still references it."""
+        try:
+            connection = self._get_connection()
+            api = connection.get_api()
+            removed = 0
+            notes = []
+            # apply_expired_portal turned remote DNS on only if it was off,
+            # and left this guard as the marker; with the guard gone the
+            # resolver would be open on the WAN, so turn it back off.
+            we_enabled_dns = any(r.get('id') for r in api.get_resource('/ip/firewall/filter').get(
+                comment=f'{comment_prefix} (DNS guard)'))
+            for path in ['/ip/firewall/filter', '/ip/firewall/nat', '/ip/firewall/address-list', '/ip/proxy/access']:
+                resource = api.get_resource(path)
+                for row in [r for r in resource.get() if r.get('id')]:
+                    if (row.get('comment') or '').startswith(comment_prefix):
+                        resource.remove(id=row['id'])
+                        removed += 1
+            if we_enabled_dns:
+                api.get_resource('/ip/dns').set(**{'allow-remote-requests': 'no'})
+                notes.append('router DNS remote requests turned off again')
+            proxy = api.get_resource('/ip/proxy')
+            current = (proxy.get() or [{}])[0]
+            others = [r for r in api.get_resource('/ip/proxy/access').get() if r.get('id')]
+            if not others and str(current.get('port')) == str(proxy_port):
+                proxy.set(enabled='no')
+                notes.append('web proxy turned off')
+            in_use = [s for s in api.get_resource('/ppp/secret').get(profile=profile_name) if s.get('id')]
+            profiles = api.get_resource('/ppp/profile')
+            if not in_use:
+                for p in [p for p in profiles.get(name=profile_name) if p.get('id')]:
+                    profiles.remove(id=p['id'])
+                    removed += 1
+            else:
+                notes.append(f'profile {profile_name} kept: {len(in_use)} secret(s) still use it')
+            connection.disconnect()
+            return {'success': True, 'removed_count': removed, 'notes': notes}
+        except Exception as e:
+            return {'success': False, 'error': str(e)}
+
+    def park_expired_secret(self, username, *, profile, address, rule_comment, redirect_url, fallback_comment):
+        """Move an expired customer's secret onto the portal profile at its
+        fixed address (enabled, so they stay connected), give that address
+        its own redirect to the customer's /renew link -- placed above the
+        fallback rule, which would otherwise answer first -- and drop the
+        live session so the client redials onto the new profile."""
+        try:
+            connection = self._get_connection()
+            api = connection.get_api()
+            secrets = api.get_resource('/ppp/secret')
+            rows = [s for s in secrets.get(name=username) if s.get('id')]
+            if not rows:
+                connection.disconnect()
+                return {'success': False, 'error': 'Secret not found'}
+            secrets.set(id=rows[0]['id'], profile=profile, **{'remote-address': address}, disabled='no')
+
+            access = api.get_resource('/ip/proxy/access')
+            fb = [r for r in access.get(comment=fallback_comment) if r.get('id')]
+            self._proxy_redirect_upsert(access, rule_comment, address, redirect_url,
+                                        place_before=fb[0]['id'] if fb else None)
+
+            active = api.get_resource('/ppp/active')
+            for session in [s for s in active.get(name=username) if s.get('id')]:
+                active.remove(id=session['id'])
+            connection.disconnect()
+            return {'success': True}
+        except Exception as e:
+            logger.error(f"Failed to park expired PPPoE secret {username}: {e}")
+            return {'success': False, 'error': str(e)}
+
+    def unpark_secret(self, username, *, rule_comment, remote_address=None):
+        """Undo park_expired_secret's extras: the customer's proxy redirect,
+        and the parked remote-address (restored to their own static one if
+        they have it, otherwise unset so the profile's pool applies). The
+        profile itself is set by the normal activation that follows."""
+        try:
+            connection = self._get_connection()
+            api = connection.get_api()
+            access = api.get_resource('/ip/proxy/access')
+            for row in [r for r in access.get(comment=rule_comment) if r.get('id')]:
+                access.remove(id=row['id'])
+            secrets = api.get_resource('/ppp/secret')
+            rows = [s for s in secrets.get(name=username) if s.get('id')]
+            if rows:
+                if remote_address:
+                    secrets.set(id=rows[0]['id'], **{'remote-address': remote_address})
+                else:
+                    secrets.call('unset', {'numbers': rows[0]['id'], 'value-name': 'remote-address'})
+            connection.disconnect()
+            return {'success': True}
+        except Exception as e:
+            logger.error(f"Failed to unpark PPPoE secret {username}: {e}")
+            return {'success': False, 'error': str(e)}
+
     # Scheduled maintenance runs on the router itself (/system/scheduler), so
     # it still fires if the billing server is offline.
     MAINTENANCE_COMMENT_PREFIX = 'ISP Billing - Scheduled'
@@ -1509,6 +2004,234 @@ class MikroTikService:
         except Exception as e:
             logger.info(f"Reboot sent to {self.host}; connection closed: {e}")
         return {'success': True}
+
+    def read_wan_setup(self, wan_interface):
+        """What a factory reset would lose that the portal needs to reach
+        the router again: how the WAN gets its address, the default
+        route and DNS (static WANs), the router's name and API ports."""
+        try:
+            connection = self._get_connection()
+            api = connection.get_api()
+            dhcp = [c for c in api.get_resource('/ip/dhcp-client').get(interface=wan_interface)
+                    if c.get('id') and str(c.get('disabled', 'false')).lower() not in ('true', 'yes')]
+            addresses = [a.get('address') for a in api.get_resource('/ip/address').get(interface=wan_interface)
+                         if a.get('id') and str(a.get('dynamic', 'false')).lower() not in ('true', 'yes')]
+            gateways = [r.get('gateway') for r in api.get_resource('/ip/route').get()
+                        if r.get('dst-address') == '0.0.0.0/0' and r.get('gateway')
+                        and str(r.get('dynamic', 'false')).lower() not in ('true', 'yes')]
+            dns = (api.get_resource('/ip/dns').get() or [{}])[0].get('servers', '')
+            identity = (api.get_resource('/system/identity').get() or [{}])[0].get('name', '')
+            services = {sv.get('name'): sv for sv in api.get_resource('/ip/service').get()}
+            files = [f['name'] for f in self._list_files(api)]
+            wireguard = self._read_wireguard(api)
+            connection.disconnect()
+            return {
+                'success': True, 'dhcp': bool(dhcp), 'addresses': addresses,
+                'gateway': gateways[0] if gateways else '', 'dns': dns, 'identity': identity,
+                'api_port': (services.get('api') or {}).get('port', '8728'),
+                'api_ssl_port': (services.get('api-ssl') or {}).get('port', '8729'),
+                'has_flash': 'flash' in files,
+                'wireguard': wireguard,
+            }
+        except Exception as e:
+            return {'success': False, 'error': str(e)}
+
+    # The firewall-rule settings copied for a WireGuard rule across a reset:
+    # the matchers a hand-written "let the VPN in" rule uses. Counters and
+    # other read-only fields the API prints are left out, so the add can't
+    # fail on them.
+    WIREGUARD_RULE_FIELDS = ('chain', 'action', 'in-interface', 'out-interface', 'src-address', 'dst-address',
+                             'protocol', 'src-port', 'dst-port', 'connection-state', 'to-addresses', 'to-ports',
+                             'disabled', 'comment')
+
+    @staticmethod
+    def _read_wireguard(api):
+        """
+        The router's WireGuard tunnels and what hangs off them -- the
+        addresses on them, the static routes through them and the firewall
+        and NAT rules naming them -- so a factory reset can put them back.
+        A remote router is often reached *only* through such a tunnel, and
+        losing it on reset would leave it unreachable with nobody on site.
+
+        The interface's private key is needed to rebuild it (a new key
+        means a new peer on the VPN server); if the API user can't read it
+        (no "sensitive" policy) `error` says so and the reset is refused.
+        RouterOS 6 has no WireGuard: then the lists are empty.
+        """
+        def live(row):
+            return row.get('id') and str(row.get('dynamic', 'false')).lower() not in ('true', 'yes')
+
+        empty = {'interfaces': [], 'peers': [], 'addresses': [], 'routes': [], 'filter': [], 'nat': [], 'error': ''}
+        try:
+            interfaces = [i for i in api.get_resource('/interface/wireguard').get() if i.get('id')]
+        except Exception:
+            return empty
+        if not interfaces:
+            return empty
+        names = {i.get('name') for i in interfaces}
+        missing_key = [i.get('name') for i in interfaces if not i.get('private-key')]
+        peers = [p for p in api.get_resource('/interface/wireguard/peers').get()
+                 if p.get('id') and p.get('interface') in names]
+        addresses = [a for a in api.get_resource('/ip/address').get() if live(a) and a.get('interface') in names]
+
+        def through_tunnel(route):
+            gateway = route.get('gateway') or ''
+            return gateway in names or gateway.rsplit('%', 1)[-1] in names
+
+        routes = [r for r in api.get_resource('/ip/route').get()
+                  if live(r) and through_tunnel(r) and r.get('routing-table', 'main') == 'main']
+
+        def rules(path):
+            return [r for r in api.get_resource(path).get()
+                    if live(r) and (r.get('in-interface') in names or r.get('out-interface') in names)]
+
+        return {
+            'interfaces': interfaces, 'peers': peers, 'addresses': addresses, 'routes': routes,
+            'filter': rules('/ip/firewall/filter'), 'nat': rules('/ip/firewall/nat'),
+            'error': (f"can't read the private key of WireGuard {', '.join(missing_key)} (the portal's router "
+                      f"login needs the 'sensitive' policy), so the tunnel couldn't be rebuilt after the reset"
+                      if missing_key else ''),
+        }
+
+    @staticmethod
+    def _list_files(api, extra=()):
+        return list_router_files(api, extra)
+
+    @staticmethod
+    def _is_hotspot_file(name):
+        return bool(re.match(r'^(flash/)?hotspot(/|$)', name or ''))
+
+    def factory_reset_keeping_access(self, script_path, script):
+        """
+        Reset the router to an empty configuration, keeping its users, and
+        have it run `script` (uploaded to `script_path`) as soon as it's
+        back -- RouterOS's own run-after-reset, so the access the script
+        restores is there without anyone at the router. Files survive a
+        reset, so the hotspot folder (login page and the rest) is deleted
+        first for a clean re-provision. The connection drops as the router
+        resets, so an error after the reset command is sent counts as
+        success, like reboot().
+        """
+        try:
+            connection = self._get_connection()
+            api = connection.get_api()
+            files = api.get_resource('/file')
+            listed = self._list_files(api)
+            hotspot = [f for f in listed if self._is_hotspot_file(f['name'])]
+            # Deepest first, so a folder is empty by the time it's removed.
+            for f in sorted(hotspot, key=lambda f: -len(f.get('name', ''))):
+                try:
+                    files.remove(id=f['id'])
+                except Exception as e:  # already gone with its folder
+                    logger.info(f"{self.host}: could not remove {f.get('name')}: {e}")
+            for f in [f for f in listed if f['name'] == script_path]:
+                files.remove(id=f['id'])
+            files.add(name=script_path, contents=script)
+        except Exception as e:
+            return {'success': False, 'error': str(e)}
+        try:
+            api.get_resource('/system').call('reset-configuration', {
+                'keep-users': 'yes', 'no-defaults': 'yes', 'skip-backup': 'yes', 'run-after-reset': script_path,
+            })
+        except Exception as e:
+            logger.info(f"Reset sent to {self.host}; connection closed: {e}")
+        return {'success': True, 'hotspot_files_removed': len(hotspot)}
+
+    def get_load_metrics(self):
+        """Read-only sample for a load test: CPU, memory, and how many PPPoE
+        and hotspot sessions are up (all, and the test's own). One API
+        connection, a handful of prints -- cheap enough every few seconds."""
+        try:
+            from django.conf import settings
+            prefix = settings.LOADTEST_PREFIX
+            connection = self._get_connection()
+            api = connection.get_api()
+            res = (api.get_resource('/system/resource').get() or [{}])[0]
+            ppp = [a.get('name', '') for a in api.get_resource('/ppp/active').get() if a.get('id')]
+            hotspot = [a.get('user', '') for a in api.get_resource('/ip/hotspot/active').get() if a.get('id')]
+            connection.disconnect()
+            total = int(res.get('total-memory') or 0)
+            free = int(res.get('free-memory') or 0)
+            return {
+                'success': True,
+                'cpu': int(res.get('cpu-load') or 0),
+                'memory_pct': round((total - free) * 100 / total, 1) if total else None,
+                'ppp_active': len(ppp), 'ppp_test': sum(1 for n in ppp if n.startswith(prefix)),
+                'hotspot_active': len(hotspot), 'hotspot_test': sum(1 for n in hotspot if n.startswith(prefix)),
+            }
+        except Exception as e:
+            return {'success': False, 'error': str(e)}
+
+    def find_bridge_host(self, mac):
+        """Which port the router last saw `mac` on ({'interface', 'bridge'}),
+        or None -- e.g. to check a load-test agent is cabled to THIS router."""
+        try:
+            connection = self._get_connection()
+            hosts = connection.get_api().get_resource('/interface/bridge/host').get()
+            connection.disconnect()
+        except Exception as e:
+            return {'error': str(e)}
+        for h in hosts:
+            if (h.get('mac-address') or '').upper() == mac.upper():
+                return {'interface': h.get('on-interface') or h.get('interface'), 'bridge': h.get('bridge')}
+        return None
+
+    def hotspot_pool_room(self, pool_name='hotspot_pool', server='hotspot_dhcp'):
+        """(addresses in the hotspot DHCP pool, leases holding one) -- how
+        many more hotspot devices can get an address."""
+        try:
+            import ipaddress
+            connection = self._get_connection()
+            api = connection.get_api()
+            pools = [p for p in api.get_resource('/ip/pool').get(name=pool_name) if p.get('id')]
+            leases = [l for l in api.get_resource('/ip/dhcp-server/lease').get()
+                      if l.get('id') and l.get('server') == server]
+            connection.disconnect()
+            size = 0
+            for part in ((pools[0].get('ranges') or '') if pools else '').split(','):
+                if '-' in part:
+                    lo, hi = (ipaddress.ip_address(x.strip()) for x in part.split('-', 1))
+                    size += int(hi) - int(lo) + 1
+                elif part.strip():
+                    size += 1
+            return {'success': True, 'size': size, 'used': len(leases)}
+        except Exception as e:
+            return {'success': False, 'error': str(e)}
+
+    def remove_by_prefix(self, prefix):
+        """Remove every PPPoE secret/session, hotspot user/session and
+        PPP/hotspot user profile whose name starts with `prefix` -- the
+        sweep after a load test, so nothing of it stays on the router even
+        if the per-customer cleanup missed something."""
+        removed = 0
+        try:
+            connection = self._get_connection()
+            api = connection.get_api()
+            from django.conf import settings
+            mac = settings.LOADTEST_MAC_PREFIX.upper()
+            for path, key, match in (
+                    ('/ppp/active', 'name', prefix), ('/ip/hotspot/active', 'user', prefix),
+                    ('/ppp/secret', 'name', prefix), ('/ip/hotspot/user', 'name', prefix),
+                    ('/ppp/profile', 'name', prefix), ('/ip/hotspot/user/profile', 'name', prefix),
+                    # What the simulated devices leave behind: their address
+                    # leases (held an hour otherwise -- enough runs emptied
+                    # the hotspot pool) and hotspot host entries.
+                    ('/ip/dhcp-server/lease', 'mac-address', mac), ('/ip/hotspot/host', 'mac-address', mac)):
+                resource = api.get_resource(path)
+                for row in resource.get():
+                    value = row.get(key) or ''
+                    if key == 'mac-address':
+                        value = value.upper()
+                    if row.get('id') and value.startswith(match):
+                        try:
+                            resource.remove(id=row['id'])
+                            removed += 1
+                        except Exception as e:
+                            logger.info(f"{self.host}: could not remove {path} {row.get(key)}: {e}")
+            connection.disconnect()
+            return {'success': True, 'removed': removed}
+        except Exception as e:
+            return {'success': False, 'error': str(e), 'removed': removed}
 
     def set_maintenance_schedule(self, task, frequency, time_of_day):
         """Creates/replaces the router scheduler entry for `task` ('backup' or

@@ -23,6 +23,7 @@ urlpatterns = [
     path('api/archive/', include('apps.archive.urls')),
     path('api/loyalty/', include('apps.loyalty.urls')),
     path('api/invoicing/', include('apps.invoicing.urls')),
+    path('api/tr069/', include('apps.tr069.urls')),
 ]
 
 # Debug toolbar (development only)

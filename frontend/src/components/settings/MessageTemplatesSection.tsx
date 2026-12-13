@@ -103,7 +103,7 @@ function TemplateEditor({ value, onChange, placeholders }: {
     );
 }
 
-function SystemTemplateRow({ template }: { template: SystemTemplate }) {
+export function SystemTemplateRow({ template }: { template: SystemTemplate }) {
     const queryClient = useQueryClient();
     const [open, setOpen] = useState(false);
     const [body, setBody] = useState(template.body);

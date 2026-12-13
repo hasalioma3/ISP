@@ -102,8 +102,11 @@ class DashboardStatsView(APIView):
 
     def get(self, request):
         now = timezone.now()
-        start_of_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        # Nairobi days and months, not UTC ones (for the first three hours
+        # of a day/month the UTC one is still the previous).
+        local_now = timezone.localtime(now)
+        start_of_today = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_of_month = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
         # Active Subscribers
         active_subs = Subscription.objects.filter(status='active', expiry_date__gt=now).count()
@@ -144,12 +147,23 @@ class DashboardStatsView(APIView):
         avg_ticket_30d = (
             float(revenue_30d['total']) / revenue_30d['n'] if revenue_30d['n'] else 0
         )
+        # This calendar month so far vs the same stretch of last month (1st
+        # up to the same day and time), for the dashboard's revenue KPI --
+        # a month is what gets compared, and a fair % change needs equal
+        # lengths, not a whole last month against a half-done one.
+        month_so_far = completed.filter(created_at__gte=start_of_month).aggregate(total=Sum('amount'), n=Count('id'))
+        start_of_last_month = (start_of_month - timedelta(days=1)).replace(day=1)
+        last_month_cutoff = min(start_of_last_month + (local_now - start_of_month), start_of_month)
+        revenue_prev_month_to_date = completed.filter(
+            created_at__gte=start_of_last_month, created_at__lt=last_month_cutoff,
+        ).aggregate(total=Sum('amount'))['total'] or 0
+        avg_ticket_month = float(month_so_far['total']) / month_so_far['n'] if month_so_far['n'] else 0
 
-        # STK push success rate over 30 days: of the prompts that reached a
+        # STK push success rate this month: of the prompts that reached a
         # final state, how many were paid. Still-open prompts are left out so
         # a burst of in-flight requests doesn't read as failures.
         from apps.payments.models import PaymentRequest
-        stk = PaymentRequest.objects.filter(created_at__gte=now - timedelta(days=30)).aggregate(
+        stk = PaymentRequest.objects.filter(created_at__gte=start_of_month).aggregate(
             done=Count('id', filter=Q(status='completed')),
             final=Count('id', filter=Q(status__in=['completed', 'failed', 'timeout', 'cancelled'])),
         )
@@ -197,6 +211,8 @@ class DashboardStatsView(APIView):
             'revenue_30d': float(revenue_30d['total'] or 0) if show_income else None,
             'revenue_prev_30d': float(revenue_prev_30d) if show_income else None,
             'avg_ticket_30d': round(avg_ticket_30d, 2) if show_income else None,
+            'revenue_prev_month_to_date': float(revenue_prev_month_to_date) if show_income else None,
+            'avg_ticket_month': round(avg_ticket_month, 2) if show_income else None,
             'stk_success_rate': stk_success_rate if show_income else None,
             'hotspot_online': hotspot_online,
             'pppoe_online': pppoe_online,
@@ -1174,3 +1190,440 @@ class DayBreakdownView(APIView):
             'upload_gb': round(up / gb, 2), 'download_gb': round(down / gb, 2),
             'by_type': by_type, 'items': items,
         }
+
+
+class FupClientsView(APIView):
+    """
+    PPPoE subscribers whose speed is currently cut by a FUP, for the
+    dashboard: this billing period's data against the plan's FUP limit.
+
+    "Period" is the subscription itself (start_date to expiry), because
+    that is what enforce_subscription_fup counts when it throttles someone
+    -- a calendar-month total would disagree with the reason they were
+    throttled for anyone whose plan didn't start on the 1st. Daily-FUP
+    throttles (today only) are listed too, flagged, with today's usage
+    against the daily limit, since to the customer it is the same "my
+    speed dropped" call.
+
+    Open to technicians and sales as well as admins: it's the list support
+    staff need when a customer rings about slow speeds, and it carries no
+    money figures.
+    """
+    permission_classes = [RoleAllowed('admin', 'sales', 'technician')]
+
+    def get(self, request):
+        from apps.network.tasks import _usage_by_subscription
+
+        now = timezone.now()
+        today = timezone.localdate()
+        subs = list(Subscription.objects.filter(
+            status='active', expiry_date__gt=now, plan__service_type='pppoe',
+        ).filter(Q(fup_applied=True) | Q(daily_fup_date=today)).select_related('customer', 'plan'))
+        ids = [s.pk for s in subs]
+        period = _usage_by_subscription(ids)
+        daily = _usage_by_subscription([s.pk for s in subs if s.daily_fup_date == today], day=today)
+        routers = dict(PPPoESecret.objects.filter(customer_id__in=[s.customer_id for s in subs])
+                       .values_list('customer_id', 'router__name'))
+
+        gb = 1024 ** 3
+        rows = []
+        for s in subs:
+            plan = s.plan
+            used = period.get(s.pk, 0)
+            limit = plan.fup_limit_gb
+            daily_on = s.daily_fup_date == today
+            if s.fup_applied:
+                speed = (plan.fup_download_speed, plan.fup_upload_speed)
+            else:
+                speed = (plan.daily_fup_download_speed, plan.daily_fup_upload_speed)
+            rows.append({
+                'subscription_id': s.pk,
+                'customer_id': s.customer_id,
+                'username': s.customer.username,
+                'name': s.customer.get_full_name() or s.customer.username,
+                'phone': mask_msisdn(s.customer.phone_number),
+                'plan': plan.name,
+                'router': routers.get(s.customer_id) or '',
+                'period_start': s.usage_since or s.start_date,
+                'expires': s.expiry_date,
+                'resets_at': s.usage_period_end(),
+                'used_gb': round(used / gb, 2),
+                'fup_limit_gb': limit,
+                'percent': round(used * 100 / (limit * gb), 1) if limit else None,
+                'monthly_fup': s.fup_applied,
+                'daily_fup': daily_on,
+                'today_gb': round(daily.get(s.pk, 0) / gb, 2) if daily_on else None,
+                'daily_limit_gb': float(plan.daily_fup_limit_gb) if daily_on and plan.daily_fup_limit_gb else None,
+                'throttled_to': f'{speed[0]}M/{speed[1]}M' if speed[0] and speed[1] else '',
+                'normal_speed': f'{plan.download_speed}M/{plan.upload_speed}M',
+            })
+        rows.sort(key=lambda r: (-(r['percent'] or 0), r['username']))
+        return Response({'count': len(rows), 'results': rows})
+
+
+def spot_key_str(key):
+    """('loc', 7) -> 'loc-7'; ('raw', 2, 'hotspot1') -> 'raw-2-hotspot1'."""
+    if key[0] == 'loc':
+        return f'loc-{key[1]}'
+    return f'raw-{key[1] if key[1] is not None else "none"}-{key[2]}'
+
+
+def parse_spot_key(value):
+    parts = (value or '').split('-', 2)
+    if len(parts) >= 2 and parts[0] == 'loc' and parts[1].isdigit():
+        return ('loc', int(parts[1]))
+    if len(parts) == 3 and parts[0] == 'raw':
+        return ('raw', int(parts[1]) if parts[1].isdigit() else None, parts[2])
+    return None
+
+
+class HotspotLocationReportView(APIView):
+    """
+    Per hotspot spot (network.HotspotLocation) for a date range: who used
+    it, how much data, what it sold, and how many are on it now.
+
+    A spot is recognised from the access point a device was on (when its
+    access points are polled -- the only way to tell apart spots that share
+    a router port and hotspot server), else from the router's hotspot
+    server. Hotspot usage that has neither shows under its router as
+    "server not recorded".
+
+    A SALE is placed at the spot the buyer's device was on when they paid
+    (portal payments and vouchers record the device; the access point
+    sightings say where it was). When that isn't known -- no polled access
+    point, or a cash/paybill sale for a device never seen -- it falls back
+    to where what was bought was first used; one never used shows under
+    "Not used yet". `sales_at_purchase` says how many were placed the
+    first, exact way.
+
+    Admin and sales: it carries money figures.
+    """
+    permission_classes = [RoleAllowed('admin', 'sales')]
+    HOTSPOT = ('hotspot', 'both')
+    SLACK = timedelta(minutes=10)
+
+    def get(self, request):
+        import bisect
+        from apps.network.models import AccessPoint, HotspotLocation
+        from apps.network.services.access_points import SightingIndex, current_access_points
+
+        today = timezone.localdate()
+        try:
+            start = dt.date.fromisoformat(request.query_params.get('start_date') or '')
+        except ValueError:
+            start = today - timedelta(days=29)
+        try:
+            end = dt.date.fromisoformat(request.query_params.get('end_date') or '')
+        except ValueError:
+            end = today
+        if end < start:
+            start, end = end, start
+
+        routers = {r.ip_address: r for r in Router.objects.all()}
+        by_id = {r.pk: r for r in routers.values()}
+        locations = {l.pk: l for l in HotspotLocation.objects.select_related('router')}
+        loc_by_server = {(l.router_id, l.hotspot_server): l.pk for l in locations.values() if l.hotspot_server}
+        ap_names = {}
+        loc_by_ap = {}
+        for ap in AccessPoint.objects.all():
+            loc_by_ap[ap.pk] = ap.location_id
+            ap_names.setdefault(ap.location_id, []).append(ap.name)
+
+        rows = {}
+
+        def key_for(router_id, server, ap_id=None):
+            if ap_id in loc_by_ap:
+                return ('loc', loc_by_ap[ap_id])
+            if server and (router_id, server) in loc_by_server:
+                return ('loc', loc_by_server[(router_id, server)])
+            return ('raw', router_id, server or '')
+
+        def row(key):
+            if key not in rows:
+                if key[0] == 'loc':
+                    loc = locations[key[1]]
+                    info = {'location': loc.pk, 'router': loc.router_id, 'router_name': loc.router.name,
+                            'hotspot_server': loc.hotspot_server, 'name': loc.name, 'named': True,
+                            'access_points': sorted(ap_names.get(loc.pk, []))}
+                else:
+                    router = by_id.get(key[1])
+                    rname = router.name if router else 'Unknown router'
+                    info = {'location': None, 'router': key[1], 'router_name': rname, 'hotspot_server': key[2],
+                            'name': f"{rname} · {key[2] or 'server not recorded'}", 'named': False,
+                            'access_points': []}
+                rows[key] = {**info, 'key': spot_key_str(key), 'online_now': 0, 'on_wifi': 0, 'users': set(),
+                             'data_bytes': 0,
+                             'last_used': None,
+                             'sales_count': 0, 'sales_amount': 0.0, 'sales_at_purchase': 0,
+                             'voucher_count': 0, 'voucher_value': 0.0}
+            return rows[key]
+
+        def record_key(r):
+            router = routers.get(r['nas_ip_address'])
+            return key_for(router.pk if router else None, r['hotspot_server'], r['access_point_id'])
+
+        hotspot_usage = UsageRecord.objects.filter(
+            Q(hotspot_server__gt='') | Q(access_point__isnull=False)
+            | Q(subscription__plan__service_type__in=self.HOTSPOT))
+
+        # Usage in the range.
+        for r in hotspot_usage.filter(created_at__date__gte=start, created_at__date__lte=end).values(
+                'nas_ip_address', 'hotspot_server', 'access_point_id', 'customer_id', 'upload_bytes',
+                'download_bytes', 'created_at'):
+            entry = row(record_key(r))
+            entry['users'].add(r['customer_id'])
+            entry['data_bytes'] += (r['upload_bytes'] or 0) + (r['download_bytes'] or 0)
+            if entry['last_used'] is None or r['created_at'] > entry['last_used']:
+                entry['last_used'] = r['created_at']
+
+        # On it right now.
+        live = list(ActiveSession.objects.filter(session_type='hotspot').values(
+            'router_id', 'hotspot_server', 'mac_address'))
+        ap_now = current_access_points([s['mac_address'] for s in live if s['mac_address']])
+        from apps.network.services.access_points import normalize_mac
+        for s in live:
+            row(key_for(s['router_id'], s['hotspot_server'], ap_now.get(normalize_mac(s['mac_address']))))[
+                'online_now'] += 1
+
+        # Devices on each spot's access points right now, signed in or not;
+        # and every named spot listed, even before its first sale.
+        for ap_id in current_access_points().values():
+            if ap_id in loc_by_ap:
+                row(('loc', loc_by_ap[ap_id]))['on_wifi'] += 1
+        for loc_id in locations:
+            row(('loc', loc_id))
+
+        # Sales and voucher redemptions.
+        sales = list(Transaction.objects.filter(
+            status='completed', created_at__date__gte=start, created_at__date__lte=end,
+        ).filter(Q(subscription__plan__service_type__in=self.HOTSPOT)
+                 | Q(subscription__isnull=True, customer__service_type__in=self.HOTSPOT))
+            .values('customer_id', 'customer__hotspot_mac_address', 'subscription_id', 'amount', 'created_at'))
+        vouchers = list(Voucher.objects.filter(
+            used_by__isnull=False, used_at__date__gte=start, used_at__date__lte=end,
+        ).values('used_by_id', 'used_mac', 'used_by__hotspot_mac_address', 'used_at', 'amount', 'plan__price'))
+
+        # 1. Where the buyer's device was at that moment.
+        sightings = SightingIndex(
+            [(t['customer__hotspot_mac_address'], t['created_at']) for t in sales]
+            + [(v['used_mac'] or v['used_by__hotspot_mac_address'], v['used_at']) for v in vouchers])
+
+        def at_purchase(mac, when):
+            ap_id = sightings.access_point_at(mac, when) if mac else None
+            return ('loc', loc_by_ap[ap_id]) if ap_id in loc_by_ap else None
+
+        # 2. Fallback: where it was first used.
+        uses_by_sub, uses_by_customer = {}, {}
+        times = [t['created_at'] for t in sales] + [v['used_at'] for v in vouchers]
+        if times:
+            for r in hotspot_usage.filter(
+                Q(subscription_id__in={t['subscription_id'] for t in sales if t['subscription_id']})
+                | Q(customer_id__in={t['customer_id'] for t in sales} | {v['used_by_id'] for v in vouchers}),
+                created_at__gte=min(times) - self.SLACK,
+            ).order_by('created_at').values('subscription_id', 'customer_id', 'created_at', 'nas_ip_address',
+                                            'hotspot_server', 'access_point_id'):
+                use = (r['created_at'], record_key(r))
+                uses_by_sub.setdefault(r['subscription_id'], []).append(use)
+                uses_by_customer.setdefault(r['customer_id'], []).append(use)
+
+        def first_use(uses, when):
+            if not uses:
+                return None
+            i = bisect.bisect_left([u[0] for u in uses], when - self.SLACK)
+            return uses[i][1] if i < len(uses) else None
+
+        not_used = {'sales_count': 0, 'sales_amount': 0.0, 'voucher_count': 0, 'voucher_value': 0.0}
+        # Income per spot per day (or week, for long ranges) for the chart.
+        weekly = (end - start).days > 45
+        by_bucket = {}
+
+        def add_income(key, when, amount):
+            day = timezone.localtime(when).date()
+            bucket = day - timedelta(days=day.weekday()) if weekly else day
+            slot = by_bucket.setdefault(bucket, {})
+            name = spot_key_str(key) if key else 'not-used'
+            slot[name] = slot.get(name, 0.0) + amount
+
+        for t in sales:
+            key = at_purchase(t['customer__hotspot_mac_address'], t['created_at'])
+            exact = key is not None
+            if key is None:
+                uses = uses_by_sub.get(t['subscription_id']) if t['subscription_id'] else None
+                key = first_use(uses or uses_by_customer.get(t['customer_id']), t['created_at'])
+            target = row(key) if key else not_used
+            target['sales_count'] += 1
+            target['sales_amount'] += float(t['amount'])
+            add_income(key, t['created_at'], float(t['amount']))
+            if exact:
+                target['sales_at_purchase'] += 1
+        for v in vouchers:
+            key = (at_purchase(v['used_mac'] or v['used_by__hotspot_mac_address'], v['used_at'])
+                   or first_use(uses_by_customer.get(v['used_by_id']), v['used_at']))
+            target = row(key) if key else not_used
+            target['voucher_count'] += 1
+            target['voucher_value'] += float(v['amount'] or v['plan__price'] or 0)
+            add_income(key, v['used_at'], float(v['amount'] or v['plan__price'] or 0))
+
+        gb = 1024 ** 3
+        out = []
+        for entry in rows.values():
+            out.append({
+                **{k: v for k, v in entry.items() if k not in ('users', 'data_bytes')},
+                'users': len(entry['users']),
+                'data_gb': round(entry['data_bytes'] / gb, 2),
+                'sales_amount': round(entry['sales_amount'], 2),
+                'voucher_value': round(entry['voucher_value'], 2),
+                'total_value': round(entry['sales_amount'] + entry['voucher_value'], 2),
+            })
+        out.sort(key=lambda r: (-r['total_value'], -r['data_gb'], r['name']))
+        totals = {k: round(sum(r[k] for r in out) + not_used.get(k, 0), 2)
+                  for k in ('sales_count', 'sales_amount', 'voucher_count', 'voucher_value', 'data_gb',
+                            'online_now', 'sales_at_purchase')}
+        totals['total_value'] = round(totals['sales_amount'] + totals['voucher_value'], 2)
+        # Every bucket in the range, zero-filled, so the chart's x-axis is
+        # continuous.
+        trend, bucket = [], (start - timedelta(days=start.weekday()) if weekly else start)
+        while bucket <= end:
+            trend.append({'date': bucket, 'values': {k: round(v, 2) for k, v in by_bucket.get(bucket, {}).items()}})
+            bucket += timedelta(days=7 if weekly else 1)
+        return Response({
+            'start_date': start, 'end_date': end, 'results': out, 'totals': totals,
+            'trend': {'bucket': 'week' if weekly else 'day', 'points': trend},
+            'not_used_yet': {**not_used, 'sales_amount': round(not_used['sales_amount'], 2),
+                             'voucher_value': round(not_used['voucher_value'], 2)},
+        })
+
+
+class HotspotSpotDevicesView(APIView):
+    """
+    The devices at one spot right now -- on its access points (whether or
+    not they've signed in) and in its hotspot sessions -- each matched to
+    the customer who bought with it: their plan, the data they've used and
+    what they've paid. `spot` is a row key from HotspotLocationReportView.
+
+    A device is matched by MAC: its live hotspot session first, then the
+    device a portal purchase recorded (Customer.hotspot_mac_address), then
+    the last voucher redeemed on it. Admin and sales (money figures).
+    """
+    permission_classes = [RoleAllowed('admin', 'sales')]
+
+    def get(self, request):
+        from apps.network.models import AccessPoint, HotspotLocation, WifiSighting
+        from apps.network.services.access_points import SIGHTING_GAP, normalize_mac
+        from apps.network.tasks import _usage_by_subscription
+
+        key = parse_spot_key(request.query_params.get('spot'))
+        if key is None:
+            return Response({'error': 'spot is required'}, status=400)
+        today = timezone.localdate()
+        try:
+            start = dt.date.fromisoformat(request.query_params.get('start_date') or '')
+        except ValueError:
+            start = today - timedelta(days=29)
+        now = timezone.now()
+
+        devices = {}  # mac -> info
+
+        def device(mac):
+            return devices.setdefault(mac, {'mac': mac, 'access_point': None, 'connected_since': None,
+                                            'signed_in': False, 'ip_address': None, 'session_data_mb': None})
+
+        # 1. On the spot's access points.
+        if key[0] == 'loc':
+            location = HotspotLocation.objects.filter(pk=key[1]).first()
+            if location is None:
+                return Response({'error': 'unknown spot'}, status=404)
+            aps = {ap.pk: ap.name for ap in AccessPoint.objects.filter(location=location)}
+            for row in WifiSighting.objects.filter(access_point_id__in=aps, last_seen__gte=now - SIGHTING_GAP):
+                d = device(row.mac_address)
+                d['access_point'] = aps[row.access_point_id]
+                d['connected_since'] = row.first_seen
+            router_id, server = location.router_id, location.hotspot_server
+        else:
+            aps, router_id, server = {}, key[1], key[2]
+
+        # 2. Live hotspot sessions at the spot: those of its access-point
+        # devices, plus (for a server-defined spot) the server's sessions.
+        sessions = ActiveSession.objects.filter(session_type='hotspot')
+        if key[0] == 'raw' or server:
+            sessions = sessions.filter(Q(router_id=router_id, hotspot_server=server)
+                                       | Q(mac_address__in=_mac_variants(devices)))
+        else:
+            sessions = sessions.filter(mac_address__in=_mac_variants(devices))
+        session_customer = {}
+        for sess in sessions.select_related('customer'):
+            mac = normalize_mac(sess.mac_address)
+            if not mac:
+                continue
+            d = device(mac)
+            d['signed_in'] = True
+            d['ip_address'] = sess.ip_address
+            d['connected_since'] = d['connected_since'] or sess.start_time
+            d['session_data_mb'] = round((sess.upload_bytes + sess.download_bytes) / 1024 ** 2, 1)
+            session_customer[mac] = sess.customer
+
+        # 3. Who bought with each device.
+        variants = _mac_variants(devices)
+        by_mac = {normalize_mac(c.hotspot_mac_address): c
+                  for c in Customer.objects.filter(hotspot_mac_address__in=variants)}
+        voucher_customer = {}
+        for v in Voucher.objects.filter(used_mac__in=variants, used_by__isnull=False).select_related(
+                'used_by').order_by('used_at'):
+            voucher_customer[normalize_mac(v.used_mac)] = v.used_by
+        owners = {mac: session_customer.get(mac) or by_mac.get(mac) or voucher_customer.get(mac)
+                  for mac in devices}
+        customer_ids = {c.pk for c in owners.values() if c}
+
+        subs = {}
+        for sub in Subscription.objects.filter(customer_id__in=customer_ids).select_related('plan').order_by(
+                'created_at'):
+            current = sub.status == 'active' and sub.expiry_date > now
+            if current or sub.customer_id not in subs or not subs[sub.customer_id][1]:
+                subs[sub.customer_id] = (sub, current)
+        period_used = _usage_by_subscription([s.pk for s, _ in subs.values()])
+        range_used = {r['customer_id']: (r['up'] or 0) + (r['down'] or 0) for r in UsageRecord.objects.filter(
+            customer_id__in=customer_ids, created_at__date__gte=start).values('customer_id').annotate(
+            up=Sum('upload_bytes'), down=Sum('download_bytes'))}
+
+        from django.db.models.functions import Coalesce
+
+        def sums(qs, who):
+            return {r[who]: float(r['v'] or 0) for r in qs.values(who).annotate(v=Sum('value'))}
+
+        txns = Transaction.objects.filter(customer_id__in=customer_ids, status='completed').annotate(value=F('amount'))
+        vouchers = Voucher.objects.filter(used_by_id__in=customer_ids).annotate(
+            value=Coalesce('amount', 'plan__price'))
+        paid_all, paid_range = sums(txns, 'customer_id'), sums(txns.filter(created_at__date__gte=start), 'customer_id')
+        vouch_all = sums(vouchers, 'used_by_id')
+        vouch_range = sums(vouchers.filter(used_at__date__gte=start), 'used_by_id')
+
+        gb = 1024 ** 3
+        out = []
+        for mac, d in devices.items():
+            c = owners.get(mac)
+            sub, current = subs.get(c.pk, (None, False)) if c else (None, False)
+            out.append({
+                **d,
+                'customer': {'id': c.pk, 'username': c.username, 'name': c.get_full_name() or c.username,
+                             'phone': mask_msisdn(c.phone_number)} if c else None,
+                'plan': {'name': sub.plan.name, 'price': float(sub.plan.price), 'active': current,
+                         'expires': sub.expiry_date,
+                         'data_used_gb': round(period_used.get(sub.pk, 0) / gb, 2),
+                         'data_limit_gb': float(sub.plan.data_limit_gb) if sub.plan.data_limit_gb else None,
+                         } if sub else None,
+                'data_in_range_gb': round(range_used.get(c.pk, 0) / gb, 2) if c else 0,
+                'paid_in_range': round(paid_range.get(c.pk, 0) + vouch_range.get(c.pk, 0), 2) if c else 0,
+                'paid_all_time': round(paid_all.get(c.pk, 0) + vouch_all.get(c.pk, 0), 2) if c else 0,
+            })
+        out.sort(key=lambda r: (not r['signed_in'], r['customer'] is None, -(r['paid_in_range'] or 0)))
+        return Response({'spot': request.query_params.get('spot'), 'start_date': start, 'results': out,
+                         'access_points': sorted(aps.values())})
+
+
+def _mac_variants(macs):
+    """A MAC as stored in different places: AA:BB:.. and aa:bb:.. (RouterOS
+    and the portal both use colons)."""
+    out = set()
+    for mac in macs:
+        out |= {mac.upper(), mac.lower()}
+    return out

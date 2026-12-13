@@ -582,7 +582,7 @@ class VoucherRedeemView(APIView):
                 from apps.billing.models import Subscription
             
                 # Calculate expiry
-                expiry_date = timezone.now() + voucher.plan.get_duration_timedelta()
+                expiry_date = voucher.plan.expiry_from(timezone.now())
             
                 Subscription.objects.create(
                     customer=customer,
@@ -640,32 +640,77 @@ class ManualSubscriptionView(APIView):
     When a new customer is created, portal login and PPPoE/Hotspot
     credentials (same username/password, matching the self-service
     registration flow) are issued and returned once so the admin can hand
-    them to the customer. (Admin/Sales only)
+    them to the customer, and (unless `send_login_details` is false) sent
+    to the customer's phone and email by send_login_details.
+
+    This is the only way a PPPoE/static customer account is created: public
+    self-registration was removed, so every subscriber is set up by staff
+    with a phone number on file.
+
+    `plan_id` is optional. The usual flow is register only: staff create
+    the account, the customer gets the login details and signs in to the
+    portal to buy their plan (STK / paybill), so no money is recorded here.
+    With a plan, it is activated now and recorded as a cash payment.
+    Who may pass a plan:
+      - a NEW customer: admins only. Technicians and sales register the
+        account and the customer pays for their own plan, so every new
+        customer's first payment goes through M-Pesa, not cash in hand;
+      - an EXISTING customer (renew by username): admin and sales;
+      - technicians never record a payment here.
     """
-    permission_classes = [RoleAllowed('admin', 'sales')]
+    permission_classes = [RoleAllowed('admin', 'sales', 'technician')]
 
     def post(self, request):
         from apps.customers.models import Customer
+        from apps.payments.services.phone_hash import local_phone, normalize_phone
 
         data = request.data
         username = (data.get('username') or '').strip()
         plan_id = data.get('plan_id')
         password = data.get('password') or ''
         service_type = data.get('service_type') or 'pppoe'
+        send_details = str(data.get('send_login_details', True)).lower() not in ('false', '0', 'no', '')
 
         if not username:
             return Response({'error': 'username is required'}, status=status.HTTP_400_BAD_REQUEST)
 
-        try:
-            plan = BillingPlan.objects.get(id=plan_id)
-        except (BillingPlan.DoesNotExist, TypeError, ValueError):
-            return Response({'error': 'Invalid plan ID'}, status=status.HTTP_400_BAD_REQUEST)
+        role = 'admin' if request.user.is_superuser else getattr(request.user, 'role', '')
+        is_technician = role == 'technician'
+        plan = None
+        if plan_id not in (None, ''):
+            if is_technician:
+                return Response({'error': 'Technicians register the account only; the customer buys their plan '
+                                          'after logging in with the details they receive.'},
+                                status=status.HTTP_403_FORBIDDEN)
+            try:
+                plan = BillingPlan.objects.get(id=plan_id)
+            except (BillingPlan.DoesNotExist, TypeError, ValueError):
+                return Response({'error': 'Invalid plan ID'}, status=status.HTTP_400_BAD_REQUEST)
 
         created_new = False
         customer = Customer.objects.filter(username=username).first()
 
+        if customer and plan is None:
+            return Response({'error': f'"{username}" is already registered. Choose another username'
+                                      + ('.' if is_technician else ', or pick a plan to renew theirs.')},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if not customer and plan is not None and role != 'admin':
+            return Response({'error': 'A new customer is registered without a plan: they buy it themselves after '
+                                      'logging in with the details they receive. Only an admin can activate a '
+                                      'plan during registration.'},
+                            status=status.HTTP_403_FORBIDDEN)
+
         if not customer:
             phone_number = (data.get('phone_number') or '').strip()
+            if not phone_number:
+                return Response({'error': "The customer's phone number is required."},
+                                status=status.HTTP_400_BAD_REQUEST)
+            full = normalize_phone(phone_number)
+            if not (full.isdigit() and len(full) == 12):
+                return Response({'error': 'Enter a valid phone number, e.g. 0712345678.'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            # Stored as 07XXXXXXXX like every other customer record.
+            phone_number = local_phone(phone_number)
 
             if not password:
                 password = ''.join(random.choices(string.ascii_uppercase + string.digits, k=8))
@@ -695,9 +740,11 @@ class ManualSubscriptionView(APIView):
                 customer.static_ip_address = static_ip
             customer.save()
             created_new = True
-            transaction.on_commit(
-                lambda: send_welcome_notification.delay(customer.id, password)
-            )
+            if send_details:
+                # Replaces the generic welcome for staff-created accounts: it
+                # carries the same greeting plus the portal and PPPoE logins.
+                from apps.notifications.tasks import send_login_details
+                transaction.on_commit(lambda: send_login_details.delay(customer.id, password), robust=True)
         elif plan.service_type == 'static' and not customer.static_ip_address:
             static_ip = (data.get('static_ip_address') or '').strip()
             if not static_ip:
@@ -709,8 +756,20 @@ class ManualSubscriptionView(APIView):
             customer.service_type = 'static'
             customer.save(update_fields=['static_ip_address', 'service_type'])
 
+        if plan is None:
+            # Register only: the customer buys their plan themselves.
+            return Response({
+                'success': True,
+                'message': f'{customer.username} registered. They can log in and buy a plan.',
+                **self._credentials(customer, password, send_details),
+            })
+
+        from apps.billing.activation import deferrable_activation, deferred_note
         from apps.billing.services import apply_subscription
-        subscription, credited = apply_subscription(customer, plan)
+        # Recorded even if a router is unreachable; switched on there as soon
+        # as it answers (apps.billing.activation).
+        with deferrable_activation() as deferred:
+            subscription, credited = apply_subscription(customer, plan)
 
         manual_txn = Transaction.objects.create(
             customer=customer,
@@ -727,7 +786,8 @@ class ManualSubscriptionView(APIView):
 
         message = f'Subscription activated for {customer.username}'
         if credited:
-            message += f' (KES {credited} credited to their balance from the previous plan)'
+            message += f' (KES {credited} left over from the switch, added to their balance)'
+        message += deferred_note(deferred)
 
         response_data = {
             'success': True,
@@ -735,7 +795,15 @@ class ManualSubscriptionView(APIView):
             'subscription_id': subscription.id,
         }
         if created_new:
-            response_data['credentials'] = {
+            response_data.update(self._credentials(customer, password, send_details))
+        return Response(response_data)
+
+    @staticmethod
+    def _credentials(customer, password, send_details):
+        """The new account's logins (shown once) and where they were sent."""
+        return {
+            'login_details_sent_to': [x for x in (customer.phone_number, customer.email) if x] if send_details else [],
+            'credentials': {
                 'portal_username': customer.username,
                 'portal_password': password,
                 'pppoe_username': customer.pppoe_username,
@@ -743,8 +811,48 @@ class ManualSubscriptionView(APIView):
                 'hotspot_username': customer.hotspot_username,
                 'hotspot_password': customer.hotspot_password,
                 'static_ip_address': customer.static_ip_address,
-            }
-        return Response(response_data)
+            },
+        }
+
+
+class PurchaseQuoteView(APIView):
+    """
+    GET ?plan_id= -- what the logged-in customer would be charged for
+    `plan` right now: the full price for a first purchase or renewal, or
+    only the top-up when switching from a different active plan (price
+    minus the unused value left on it; see quote_plan_purchase). The
+    checkout shows this before sending the STK prompt, and uses
+    `balance_covers` to offer "switch from balance" instead.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from apps.billing.services import is_upgrade_keeping_end_date, quote_plan_purchase
+
+        try:
+            plan = BillingPlan.objects.get(id=request.query_params.get('plan_id'), is_active=True)
+        except (BillingPlan.DoesNotExist, TypeError, ValueError):
+            return Response({'error': 'Invalid plan ID'}, status=status.HTTP_400_BAD_REQUEST)
+        use_balance = request.query_params.get('use_balance') in ('1', 'true', 'yes')
+        q = quote_plan_purchase(request.user, plan, use_balance=use_balance)
+        sub = q['current_subscription']
+        balance = request.user.account_balance
+        return Response({
+            'plan_id': plan.id,
+            'price': q['price'],
+            'credit': q['credit'],
+            'balance_used': q['balance_used'],
+            'amount_due': q['amount_due'],
+            'is_switch': bool(q['current_plan']),
+            # Upgrade: the plan changes now and the current end date stays;
+            # `amount_due` is the difference for the days left.
+            'keeps_end_date': bool(q['current_plan']) and is_upgrade_keeping_end_date(sub, plan),
+            'current_plan': ({'id': q['current_plan'].id, 'name': q['current_plan'].name} if q['current_plan'] else None),
+            'current_expiry': sub.expiry_date if sub else None,
+            'account_balance': balance,
+            # Paying from balance needs price <= balance + credit (purchase_plan_from_balance).
+            'balance_covers': balance + q['credit'] >= plan.price,
+        })
 
 
 class PurchaseWithBalanceView(APIView):
@@ -794,7 +902,7 @@ class PurchaseWithBalanceView(APIView):
             status='completed',
             notes=(
                 f"Self-service purchase from balance"
-                + (f" (KES {credited} credited from previous plan)" if credited else "")
+                + (f" (net cost KES {plan.price - credited} after the switch credit)" if credited else "")
             ),
         )
 
@@ -914,7 +1022,7 @@ class PPPoEBulkImportView(APIView):
                         errors.append({'row': i, 'username': username, 'error': 'expiry_date must be YYYY-MM-DD'})
                         continue
                 else:
-                    expiry_date = timezone.now() + plan.get_duration_timedelta()
+                    expiry_date = plan.expiry_from(timezone.now())
 
                 try:
                     with transaction.atomic():
@@ -955,4 +1063,76 @@ class PPPoEBulkImportView(APIView):
             'error_count': len(errors),
             'created': created,
             'errors': errors,
+        })
+
+
+RENEW_FAILURES_PER_IP = 20
+RENEW_FAILURE_WINDOW = 15 * 60
+
+
+class RenewPortalSessionView(APIView):
+    """
+    POST {token} -- an expired PPPoE customer's router redirects their web
+    traffic to /renew?t=<token> (see apps.network.services.renew_portal);
+    this trades that token for a renewal pass: a 60-minute access token
+    that can only renew, change plan, use loyalty points and pay
+    (RENEW_PASS_ENDPOINTS), with no refresh token. It is NOT a sign-in --
+    whoever is on the customer's line can see the link -- so it returns no
+    account details beyond a first name to greet them with.
+
+    The token only works while the customer is still parked on the portal,
+    so it can't be reused once they've renewed. Bad tokens are counted per
+    IP and blocked after a burst, like voucher guesses.
+    """
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        from django.core.cache import cache
+        from apps.network.services.renew_portal import RENEW_PASS_MINUTES, customer_for_token, make_renew_pass
+
+        key = f"renew-fail:{request.META.get('REMOTE_ADDR', '')}"
+        if (cache.get(key) or 0) >= RENEW_FAILURES_PER_IP:
+            return Response({'error': 'Too many attempts. Please sign in with your username and password.'},
+                            status=status.HTTP_429_TOO_MANY_REQUESTS)
+        customer = customer_for_token(request.data.get('token'))
+        if not customer or not customer.is_active:
+            if not cache.add(key, 1, RENEW_FAILURE_WINDOW):
+                try:
+                    cache.incr(key)
+                except ValueError:
+                    cache.set(key, 1, RENEW_FAILURE_WINDOW)
+            return Response({'error': 'This renewal link has expired. Please sign in with your username and password.'},
+                            status=status.HTTP_401_UNAUTHORIZED)
+        return Response({
+            'pass': make_renew_pass(customer),
+            'expires_in': RENEW_PASS_MINUTES * 60,
+            'first_name': customer.first_name or customer.username,
+        })
+
+
+class RenewSummaryView(APIView):
+    """
+    GET -- what the renewal page needs about the signed-in customer: the
+    plan they had last (preselected for a one-tap renewal), when it ended,
+    whether they're still within it, and whether they're parked on the
+    renewal portal right now.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from apps.network.models import PPPoESecret
+        customer = request.user
+        last = (Subscription.objects.filter(customer=customer).select_related('plan')
+                .order_by('-expiry_date').first())
+        active = bool(last and last.status == 'active' and last.expiry_date > timezone.now())
+        return Response({
+            'last_plan': ({'id': last.plan.id, 'name': last.plan.name, 'price': last.plan.price,
+                           'is_active': last.plan.is_active} if last else None),
+            'last_expiry': last.expiry_date if last else None,
+            'is_active': active,
+            'parked': PPPoESecret.objects.filter(customer=customer, portal_address__isnull=False).exists(),
+            'account_balance': customer.account_balance,
+            'phone_number': customer.phone_number,
+            'service_type': customer.service_type,
         })

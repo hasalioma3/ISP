@@ -1,14 +1,13 @@
 import { Fragment, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
-import { format, subDays } from 'date-fns';
-import { ArrowLeft, ArrowRight, Calendar, ChevronDown, Loader2, RotateCw, Search } from 'lucide-react';
+import PeriodPicker, { thisMonth, type Period } from '../../components/PeriodPicker';
+import { ArrowLeft, ArrowRight, ChevronDown, Loader2, RotateCw, Search } from 'lucide-react';
 import { notificationAPI } from '../../services/api';
 import ExportMenu from '../../components/ExportMenu';
 import { EmptyState, KpiCard, Panel, PanelHeader, Skeleton, StatusBadge, formatCount, formatDateEAT } from '../../components/savanna';
 import { CheckCircle2, Send, XCircle, Percent } from 'lucide-react';
 
-const today = () => format(new Date(), 'yyyy-MM-dd');
 
 /**
  * Delivery status of every outgoing message (SMS, WhatsApp, email, Telegram),
@@ -18,8 +17,9 @@ const today = () => format(new Date(), 'yyyy-MM-dd');
  */
 export default function NotificationReport() {
     const queryClient = useQueryClient();
-    const [startDate, setStartDate] = useState(format(subDays(new Date(), 6), 'yyyy-MM-dd'));
-    const [endDate, setEndDate] = useState(today());
+    // The current calendar month by default; any period can be picked.
+    const [period, setPeriod] = useState<Period>(thisMonth);
+    const { start: startDate, end: endDate } = period;
     const [channel, setChannel] = useState('');
     const [status, setStatus] = useState('');
     const [eventType, setEventType] = useState('');
@@ -39,7 +39,6 @@ export default function NotificationReport() {
         refetchInterval: 30_000,
     });
 
-    const setRange = (days: number) => { setStartDate(format(subDays(new Date(), days - 1), 'yyyy-MM-dd')); setEndDate(today()); setPage(1); };
     const resend = async (id: number) => {
         setResending(id);
         try {
@@ -64,18 +63,7 @@ export default function NotificationReport() {
                     <p className="text-sm text-muted-foreground">Delivery status of every SMS, WhatsApp, email and Telegram message sent.</p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                    {[1, 7, 30].map((d) => (
-                        <button key={d} onClick={() => setRange(d)}
-                            className={`h-9 rounded-full px-3.5 text-[13px] font-semibold ${startDate === format(subDays(new Date(), d - 1), 'yyyy-MM-dd') && endDate === today() ? 'bg-primary text-primary-foreground' : 'bg-chip text-muted-foreground'}`}>
-                            {d === 1 ? 'Today' : `${d} days`}
-                        </button>
-                    ))}
-                    <div className="flex h-10 items-center gap-2 rounded-full border border-input bg-card px-3">
-                        <Calendar className="h-4 w-4 text-muted-foreground" />
-                        <input type="date" aria-label="From" value={startDate} max={endDate} onChange={(e) => { setStartDate(e.target.value); setPage(1); }} className="bg-transparent text-[13px] focus:outline-none" />
-                        <span className="text-muted-foreground">–</span>
-                        <input type="date" aria-label="To" value={endDate} min={startDate} onChange={(e) => { setEndDate(e.target.value); setPage(1); }} className="bg-transparent text-[13px] focus:outline-none" />
-                    </div>
+                    <PeriodPicker value={period} onChange={(p) => { setPeriod(p); setPage(1); }} />
                     <ExportMenu path="/notifications/report/" params={params} filename={`messages_${startDate}_${endDate}`} />
                 </div>
             </div>

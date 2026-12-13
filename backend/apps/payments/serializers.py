@@ -14,6 +14,8 @@ class InitiatePaymentSerializer(serializers.Serializer):
     plan_id = serializers.IntegerField()
     phone_number = serializers.CharField(max_length=15)
     mac_address = serializers.CharField(required=False, allow_blank=True, max_length=17)
+    # Net the account balance (e.g. redeemed loyalty points) off the charge.
+    use_balance = serializers.BooleanField(required=False, default=False)
     
     def validate_phone_number(self, value):
         # Stored and used as the guest username in 07XXXXXXXX form, so a

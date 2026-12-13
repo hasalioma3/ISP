@@ -156,6 +156,17 @@ def plan_management_vlan(layout, wan_interface, bridge, comment_prefix, preferre
     }
 
 
+def is_load_test_customer(customer):
+    return (customer.username or '').startswith(settings.LOADTEST_PREFIX)
+
+
+def _queue(task, *args):
+    try:
+        task.delay(*args)
+    except Exception:
+        logger.exception('Could not queue %s', getattr(task, 'name', task))
+
+
 def build_hotspot_login_html(portal_url):
     """
     RouterOS hotspot login.html: the $(...) tokens are literal text in the
@@ -189,25 +200,38 @@ class NetworkAutomation:
     """
     
     
-    def suspend_customer(self, customer):
+    def suspend_customer(self, customer, portal=False):
         """
         Suspend network access for a customer on every active router
         (hotspot access is provisioned on all of them for roaming).
+
+        portal=True is for a plan that simply ran out: a PPPoE customer on
+        a router with the renewal portal enabled is parked on it (still
+        connected, but only to the renewal page) instead of disabled.
+        Cancellations and staff suspensions keep portal=False -- those
+        customers shouldn't be invited to buy their way back in.
         """
         routers = list(Router.objects.filter(is_active=True))
+        if is_load_test_customer(customer):
+            # Only where the test put them, not every router.
+            ids = set(PPPoESecret.objects.filter(customer=customer).values_list('router_id', flat=True))
+            ids |= set(HotspotUser.objects.filter(customer=customer).values_list('router_id', flat=True))
+            routers = [r for r in routers if r.pk in ids]
+            if not routers:
+                return {'success': True}
         if not routers:
             return {'success': False, 'error': 'No active router configured'}
 
         errors = []
         for router in routers:
-            res = self._suspend_on_router(customer, router)
+            res = self._suspend_on_router(customer, router, portal=portal)
             if not res.get('success'):
                 errors.append(f"{router.name}: {res.get('error')}")
         if errors:
             return {'success': False, 'error': ", ".join(errors)}
         return {'success': True}
 
-    def _suspend_on_router(self, customer, router):
+    def _suspend_on_router(self, customer, router, portal=False):
         mikrotik = MikroTikService(
             host=router.ip_address, username=router.username, 
             password=router.password, port=router.port, use_ssl=router.use_ssl
@@ -217,7 +241,18 @@ class NetworkAutomation:
         
         try:
             # Suspend PPPoE
-            if customer.service_type in ['pppoe', 'both']:
+            parked = False
+            if customer.service_type in ['pppoe', 'both'] and portal and router.expired_portal_enabled:
+                secret = PPPoESecret.objects.filter(customer=customer, router=router).first()
+                if secret:
+                    res = self._park_on_portal(secret, router, mikrotik)
+                    parked = res['success']
+                    if not parked:
+                        # Fall back to a plain disable below: an expired
+                        # customer must never keep full access because the
+                        # portal push failed.
+                        logger.error(f"Renewal portal park failed for {customer.username}: {res.get('error')}")
+            if customer.service_type in ['pppoe', 'both'] and not parked:
                 # Update Local
                 PPPoESecret.objects.filter(customer=customer).update(status='disabled')
                 
@@ -282,11 +317,18 @@ class NetworkAutomation:
         plan_routers = plan.routers.filter(is_active=True)
         all_routers = Router.objects.filter(is_active=True)
         target_routers = plan_routers if plan_routers.exists() else all_routers
+        if is_load_test_customer(customer):
+            # Never roam a load test's accounts onto the other routers.
+            all_routers = target_routers
 
         if not all_routers.exists():
             raise Exception('No active router configured')
 
+        from apps.network.services import router_status
+
         errors = []
+        roaming_errors = []
+        hotspot_ok, hotspot_errors = [], []
 
         for router in all_routers:
             customer_hotspot = (customer.service_type in ['hotspot', 'both']) and (plan.service_type in ['hotspot', 'both'])
@@ -298,6 +340,23 @@ class NetworkAutomation:
                 enable_only_hotspot = True
             else:
                 enable_only_hotspot = False
+            # Roaming is a bonus on top of the plan's own routers: one
+            # remote router being down or slow (it once timed out on every
+            # login over a flaky VPN) must not fail -- and roll back -- every
+            # hotspot payment on the network. Roaming routers known to be
+            # offline are skipped without a connect attempt; a failure on
+            # one is logged, not raised. Sync Users puts the account there
+            # once it's back.
+            if router_status.known_offline(router):
+                # Known to be down: don't spend connect timeouts on it. A
+                # hotspot account counts like a hotspot failure (fine if
+                # another router took it); PPPoE/static on a plan router is
+                # a failure -- a paid plan is then kept and retried in the
+                # background (apps.billing.activation).
+                hotspot_only = enable_only_hotspot or not (
+                    customer.service_type in ['pppoe', 'both', 'static'] and plan.service_type in ['pppoe', 'both', 'static'])
+                (hotspot_errors if hotspot_only else errors).append(f"{router.name}: offline")
+                continue
             mikrotik = MikroTikService(
                 host=router.ip_address, username=router.username,
                 password=router.password, port=router.port, use_ssl=router.use_ssl
@@ -314,14 +373,32 @@ class NetworkAutomation:
                     self._activate_pppoe(customer, plan, router, mikrotik)
 
                 if enable_hotspot:
-                    self._activate_hotspot(customer, plan, router, mikrotik)
+                    try:
+                        self._activate_hotspot(customer, plan, router, mikrotik)
+                        hotspot_ok.append(router.name)
+                    except Exception as e:
+                        hotspot_errors.append(f"{router.name}: {str(e)}")
 
                 if enable_static and not enable_only_hotspot:
                     self._activate_static(customer, plan, router, mikrotik)
 
             except Exception as e:
-                errors.append(f"{router.name}: {str(e)}")
+                (roaming_errors if enable_only_hotspot else errors).append(f"{router.name}: {str(e)}")
 
+        # A hotspot account is the same on every router it's put on, and the
+        # customer only needs it where they are. A plan with no routers of
+        # its own targets them all, so one slow remote router (Citrix 210
+        # over a flaky VPN, timing out on every login) failed and rolled
+        # back every hotspot payment. So hotspot activation counts as done
+        # if it worked on at least one router; the others are logged, and
+        # Sync Users adds the account there once they answer.
+        if hotspot_errors and not hotspot_ok:
+            errors.extend(hotspot_errors)
+        else:
+            roaming_errors.extend(hotspot_errors)
+        if roaming_errors:
+            logger.warning(f"{customer.username} activated without roaming on: {', '.join(roaming_errors)} "
+                           f"(Sync Users adds them there later)")
         if errors:
             error_msg = ", ".join(errors)
             logger.error(f"Failed to activate customer {customer.username}: {error_msg}")
@@ -394,6 +471,397 @@ class NetworkAutomation:
             return {'success': False, 'error': ', '.join(errors)}
         return {'success': True}
     
+    def _park_on_portal(self, secret, router, mikrotik):
+        """Park an expired PPPoE secret on the renewal portal (see
+        services/renew_portal.py). portal_since is kept if they're already
+        parked, so the repeated suspend calls an expiry makes don't keep
+        changing the link they were sent to."""
+        from apps.network.services import renew_portal as rp
+
+        secret.portal_address = rp.portal_address_for(secret.customer_id)
+        secret.portal_since = secret.portal_since or timezone.now()
+        url = rp.renew_url(router, secret)
+        if not url:
+            return {'success': False, 'error': f'{router.name} has no portal URL set'}
+        res = mikrotik.park_expired_secret(
+            secret.username, profile=rp.PROFILE_NAME, address=secret.portal_address,
+            rule_comment=rp.rule_comment(secret.customer_id), redirect_url=url,
+            fallback_comment=f'{rp.COMMENT_PREFIX} (Fallback)',
+        )
+        if not res['success']:
+            return res
+        # Keep the portal's addresses current (Cloudflare can move them);
+        # best-effort -- the customer is parked either way.
+        sync = mikrotik.sync_portal_list(rp.PORTAL_LIST, rp.portal_entries(router), rp.COMMENT_PREFIX)
+        if not sync.get('success'):
+            logger.warning(f"Could not refresh the portal address list on {router.name}: {sync.get('error')}")
+        secret.status = 'disabled'
+        secret.profile = rp.PROFILE_NAME
+        secret.synced_to_router = True
+        secret.save(update_fields=['portal_address', 'portal_since', 'status', 'profile', 'synced_to_router',
+                                   'updated_at'])
+        return {'success': True}
+
+    def _unpark_from_portal(self, secret, mikrotik):
+        from apps.network.services import renew_portal as rp
+
+        res = mikrotik.unpark_secret(secret.username, rule_comment=rp.rule_comment(secret.customer_id),
+                                     remote_address=secret.remote_address)
+        if not res['success']:
+            # Not fatal: the secret is back on a normal profile either way
+            # (outside the parked address list, so unrestricted); the
+            # leftover is a stale redirect rule / parked address.
+            logger.warning(f"Unparking {secret.username} left router leftovers: {res.get('error')}")
+        secret.portal_address = None
+        secret.portal_since = None
+
+    def enable_expired_portal(self, router):
+        """
+        Set up the renewal portal on `router` and turn it on: from now on
+        PPPoE customers whose plan runs out are parked on it instead of
+        disabled. Customers already expired (secret disabled) are parked
+        straight away. Safe to re-run (e.g. after changing the portal URL).
+        """
+        from apps.network.services import renew_portal as rp
+
+        if not rp.fallback_url(router):
+            return {'error': "Set this router's portal URL first (the renewal page is served from the same address)."}
+        try:
+            pppoe_net = ipaddress.ip_network(router.pppoe_subnet, strict=False)
+            expired_net = rp.expired_network()
+            others = [ipaddress.ip_network(n, strict=False) for n in (router.pppoe_subnet, router.hotspot_subnet) if n]
+        except ValueError as e:
+            return {'error': f'Invalid subnet: {e}'}
+        clash = [str(n) for n in others if n.overlaps(expired_net)]
+        if clash:
+            return {'error': f'MIKROTIK_EXPIRED_SUBNET {expired_net} overlaps {", ".join(clash)} on this router; '
+                             'set a free subnet in the environment file first.'}
+
+        mikrotik = MikroTikService(host=router.ip_address, username=router.username, password=router.password,
+                                   port=router.port, use_ssl=router.use_ssl)
+        res = mikrotik.apply_expired_portal(
+            subnet=str(expired_net), local_address=str(pppoe_net[1]), dns_servers=router.dns_servers,
+            rate_limit=settings.MIKROTIK_EXPIRED_RATE_LIMIT, proxy_port=settings.MIKROTIK_EXPIRED_PROXY_PORT,
+            portal_hosts=rp.portal_entries(router), fallback_url=rp.fallback_url(router),
+            comment_prefix=rp.COMMENT_PREFIX, profile_name=rp.PROFILE_NAME, address_list=rp.ADDRESS_LIST,
+            portal_list=rp.PORTAL_LIST, passthrough_hosts=settings.MIKROTIK_EXPIRED_PASSTHROUGH_HOSTS,
+        )
+        if not res.get('success'):
+            return {'error': res.get('error')}
+        router.expired_portal_enabled = True
+        router.save(update_fields=['expired_portal_enabled'])
+
+        report = list(res['report'])
+        parked, failed = 0, []
+        # Already-expired customers not yet on the portal, plus those already
+        # on it -- a re-run refreshes their redirect rule too (e.g. after a
+        # portal URL change); their link stays the same (portal_since kept).
+        from django.db.models import Q
+        waiting = PPPoESecret.objects.filter(router=router).filter(
+            Q(status='disabled', portal_address__isnull=True, customer__status='expired')
+            | Q(portal_address__isnull=False)
+        ).select_related('customer')
+        for secret in waiting:
+            r = self._park_on_portal(secret, router, mikrotik)
+            if r['success']:
+                parked += 1
+            else:
+                failed.append(f"{secret.username}: {r.get('error')}")
+        report.append(f'{parked} expired customer(s) on the portal (moved there or refreshed)')
+        return {'success': True, 'report': report, 'failed': failed}
+
+    # Factory reset keeping the portal's access (RouterViewSet.factory_reset).
+    AFTER_RESET_SCRIPT = 'isp-after-reset.rsc'
+    PORTAL_ACCESS_PREFIX = 'ISP Billing - Portal Access'  # same comments as the reset guide's Step 1
+    PORTAL_ACCESS_SOURCES = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+
+    @staticmethod
+    def _rsc_quote(value):
+        return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$') + '"'
+
+    MGMT_BRIDGE = 'management_bridge'
+    MGMT_PREFIX = 'ISP Billing - Management'
+
+    def validate_management_subnet(self, router, value):
+        """The management network typed on reset: an IPv4 private network
+        between /16 and /29 that doesn't clash with the router's own
+        subnets or its WAN address. Returns (network, error)."""
+        from apps.network.services import renew_portal as rp
+        try:
+            net = ipaddress.ip_network((value or '').strip(), strict=False)
+        except ValueError:
+            return None, 'Enter the management network like 192.168.88.0/24.'
+        if net.version != 4 or not net.is_private or not 16 <= net.prefixlen <= 29:
+            return None, 'Use a private IPv4 network between /16 and /29, e.g. 192.168.88.0/24.'
+        others = [('hotspot', router.hotspot_subnet), ('PPPoE', router.pppoe_subnet),
+                  ('renewal portal', settings.MIKROTIK_EXPIRED_SUBNET)]
+        for label, other in others:
+            try:
+                if other and net.overlaps(ipaddress.ip_network(other, strict=False)):
+                    return None, f'{net} overlaps the {label} network ({other}).'
+            except ValueError:
+                continue
+        try:
+            if ipaddress.ip_address(router.ip_address) in net:
+                return None, f"{net} contains the router's WAN address {router.ip_address}; pick another network."
+        except ValueError:
+            pass
+        return net, None
+
+    def build_after_reset_script(self, wan, wan_interface, script_path, mgmt_net):
+        """
+        The script a reset router runs on its empty configuration:
+
+        - no default bridge / DHCP server / pool (a no-defaults reset has
+          none; removed anyway in case the reset kept them);
+        - internet automatic: a DHCP client on the WAN;
+        - `management_bridge` with every other ethernet port, the first
+          address of `mgmt_net`, a DHCP server for the rest, and the
+          router answering DNS for it (closed to the WAN, so it isn't an
+          open resolver) plus NAT out to the internet. Provision later
+          moves every port but ether2 (ether3 and up, SFP, Wi-Fi) to the
+          hotspot bridge, leaving ether2 here for management;
+        - the reset guide's Step 1 portal-access rules and services;
+        - the router's WireGuard tunnels with their addresses, routes and
+          firewall/NAT rules (_wireguard_restore_lines), so a remote router
+          reached over a VPN comes back on it.
+
+        Then it deletes itself. Users survive the reset on their own
+        (keep-users), including the portal's login.
+        """
+        q = self._rsc_quote
+        gateway = mgmt_net[1]
+        first = mgmt_net[10] if mgmt_net.num_addresses > 16 else mgmt_net[2]
+        last = mgmt_net[-2]
+        mgmt = lambda tag: q(f'{self.MGMT_PREFIX} ({tag})')
+        lines = [
+            '# Written by the ISP billing portal before a factory reset. Runs once on the',
+            '# empty configuration so the portal can reach this router again, then',
+            '# deletes itself. Next: Provision, Sync Profiles, Sync Users in the portal.',
+            ':delay 15s',
+            ':do { /ip dhcp-server network remove [find] } on-error={}',
+            ':do { /ip dhcp-server remove [find] } on-error={}',
+            ':do { /ip pool remove [find] } on-error={}',
+            ':do { /interface bridge port remove [find] } on-error={}',
+            ':do { /interface bridge remove [find] } on-error={}',
+            f'/system identity set name={q(wan["identity"] or "MikroTik")}',
+            '/system clock set time-zone-name=Africa/Nairobi',
+            # A correct clock before the tunnels: most MikroTiks have no
+            # battery clock, and a WireGuard server silently ignores
+            # handshakes stamped earlier than the last one it accepted --
+            # a router back on a wrong date never reconnects (seen on
+            # Citrix 210, 12 days behind). The tunnel retries on its own
+            # once NTP has set the time.
+            ':do { /system ntp client set enabled=yes servers=time.cloudflare.com,pool.ntp.org } on-error={}',
+            *self._wireguard_restore_lines(wan.get('wireguard') or {}),
+            # Internet: automatic.
+            f'/ip dhcp-client add interface={wan_interface} disabled=no use-peer-dns=yes add-default-route=yes '
+            f'comment={q(self.PORTAL_ACCESS_PREFIX + " (WAN DHCP)")}',
+            # Management network.
+            f'/interface bridge add name={self.MGMT_BRIDGE} comment={mgmt("bridge")}',
+            f':foreach i in=[/interface ethernet find where name!="{wan_interface}"] do={{ '
+            f'/interface bridge port add bridge={self.MGMT_BRIDGE} interface=[/interface ethernet get $i name] '
+            f'comment={mgmt("port")} }}',
+            f'/ip address add address={gateway}/{mgmt_net.prefixlen} interface={self.MGMT_BRIDGE} '
+            f'comment={mgmt("address")}',
+            f'/ip pool add name=management_pool ranges={first}-{last} comment={mgmt("pool")}',
+            f'/ip dhcp-server add name=management_dhcp interface={self.MGMT_BRIDGE} address-pool=management_pool '
+            f'lease-time=1d disabled=no',
+            f'/ip dhcp-server network add address={mgmt_net} gateway={gateway} dns-server={gateway} '
+            f'comment={mgmt("dhcp")}',
+            '/ip dns set allow-remote-requests=yes servers=8.8.8.8,1.1.1.1',
+            f'/ip firewall nat add chain=srcnat src-address={mgmt_net} out-interface={wan_interface} '
+            f'action=masquerade comment={mgmt("NAT")}',
+        ]
+        ports = f'{wan["api_port"]},{wan["api_ssl_port"]},8291,22'
+        for net in self.PORTAL_ACCESS_SOURCES:
+            lines.append(f'/ip firewall filter add chain=input in-interface={wan_interface} src-address={net} '
+                         f'protocol=tcp dst-port={ports} action=accept '
+                         f'comment={q(f"{self.PORTAL_ACCESS_PREFIX} [{net}]")}')
+        lines.append(f'/ip firewall filter add chain=input in-interface={wan_interface} protocol=icmp action=accept '
+                     f'comment={q(self.PORTAL_ACCESS_PREFIX + " (ping)")}')
+        for proto in ('udp', 'tcp'):
+            lines.append(f'/ip firewall filter add chain=input in-interface={wan_interface} protocol={proto} '
+                         f'dst-port=53 action=drop comment={mgmt(f"no DNS from WAN {proto}")}')
+        for service, port in (('api', wan['api_port']), ('api-ssl', wan['api_ssl_port']), ('winbox', None),
+                              ('ssh', None)):
+            extra = f' port={port}' if port else ''
+            lines.append(f':do {{ /ip service set {service} disabled=no{extra} }} on-error={{}}')
+        lines.append(f'/file remove [find where name={q(script_path)}]')
+        return '\n'.join(lines) + '\n'
+
+    def _wireguard_restore_lines(self, wg):
+        """
+        Script lines rebuilding the router's WireGuard tunnels as they were
+        (MikroTikService._read_wireguard): interface with its own private
+        key (so the VPN server still knows it), peers, addresses, routes,
+        and the firewall/NAT rules naming the tunnel. They come before every
+        other firewall rule, so a "let the VPN in" accept stays on top as
+        it was. Each line is wrapped so one that RouterOS rejects is logged
+        and skipped rather than ending the script -- the rest of it is what
+        brings the router back.
+        """
+        q = self._rsc_quote
+
+        def args(row, fields):
+            # disabled is printed as true/false; only a disabled row says so.
+            out = [f'{f}={q(row[f])}' for f in fields if f != 'disabled' and row.get(f) not in (None, '')]
+            if 'disabled' in fields and str(row.get('disabled', '')).lower() in ('true', 'yes'):
+                out.append('disabled=yes')
+            return ' '.join(out)
+
+        def safe(command, what):
+            return f':do {{ {command} }} on-error={{ :log warning {q("ISP after-reset: could not restore " + what)} }}'
+
+        lines = []
+        for i in wg.get('interfaces', []):
+            lines.append(safe(f'/interface wireguard add {args(i, ("name", "private-key", "listen-port", "mtu", "disabled", "comment"))}',
+                              f'WireGuard {i.get("name")}'))
+        for p in wg.get('peers', []):
+            lines.append(safe('/interface wireguard peers add ' + args(p, (
+                'interface', 'public-key', 'preshared-key', 'endpoint-address', 'endpoint-port', 'allowed-address',
+                'persistent-keepalive', 'disabled', 'comment')), f'WireGuard peer on {p.get("interface")}'))
+        for a in wg.get('addresses', []):
+            lines.append(safe(f'/ip address add {args(a, ("address", "interface", "disabled", "comment"))}',
+                              f'address {a.get("address")}'))
+        for r in wg.get('routes', []):
+            lines.append(safe(f'/ip route add {args(r, ("dst-address", "gateway", "distance", "disabled", "comment"))}',
+                              f'route {r.get("dst-address")}'))
+        fields = MikroTikService.WIREGUARD_RULE_FIELDS
+        for table in ('filter', 'nat'):
+            for r in wg.get(table, []):
+                lines.append(safe(f'/ip firewall {table} add {args(r, fields)}', f'firewall {table} rule'))
+        return lines
+
+    def _wireguard_clash(self, wg, mgmt_net):
+        """The management network must not take over a network the router
+        reaches through its tunnel (e.g. the ISP system's LAN): the
+        connected route would win and the portal couldn't reach it."""
+        for row, key in [(a, 'address') for a in wg.get('addresses', [])] + \
+                        [(r, 'dst-address') for r in wg.get('routes', [])]:
+            try:
+                net = ipaddress.ip_network(row.get(key) or '', strict=False)
+            except ValueError:
+                continue
+            if net.version == 4 and net.prefixlen > 0 and net.overlaps(mgmt_net):
+                return f'{mgmt_net} overlaps {net}, which this router reaches over WireGuard; pick another network.'
+        return None
+
+    def factory_reset_router(self, router, management_subnet):
+        """
+        Reset `router` to an empty configuration while keeping what the
+        portal needs to reach it: its users and the portal-access rules
+        from the reset guide, re-created by a script the router runs after
+        the reset, which also sets internet to automatic and builds the
+        management network on `management_subnet`
+        (build_after_reset_script). The hotspot folder is deleted so
+        the next Provision starts clean. A full configuration backup is
+        saved first, and nothing happens if it can't be.
+
+        Afterwards the router has none of what Provision and the syncs put
+        on it, so the records that said it did are reset too: it's
+        unprovisioned, its secrets/users unsynced, its sessions gone, and
+        parked renewal-portal customers waiting to be parked again.
+        """
+        from apps.backups.routers import backup_router
+        from apps.network.models import ActiveSession, StaticQueueCounter
+        from apps.network.services import router_status
+
+        mgmt_net, error = self.validate_management_subnet(router, management_subnet)
+        if error:
+            return {'error': error}
+        if router_status.known_offline(router):
+            return {'error': f'{router.name} is offline; it must be reachable to reset it.'}
+        backup = backup_router(router)
+        # Any error, not just ok=False: ok only says the settings dump was
+        # saved, and a backup that broke after that (it once did, on a
+        # hotspot image in the file list) must not let a reset through.
+        if not backup['ok'] or backup.get('error'):
+            return {'error': f"Could not back up {router.name} first, so nothing was changed: "
+                             f"{backup.get('error') or 'backup failed'}"}
+        saved = self._save_reset_backup(router, backup)
+
+        mikrotik = MikroTikService(host=router.ip_address, username=router.username, password=router.password,
+                                   port=router.port, use_ssl=router.use_ssl)
+        wan_interface = settings.MIKROTIK_WAN_INTERFACE
+        wan = mikrotik.read_wan_setup(wan_interface)
+        if not wan.get('success'):
+            return {'error': f"Could not read the router's WAN setup, so nothing was changed: {wan.get('error')}"}
+        wg = wan.get('wireguard') or {}
+        if wg.get('error'):
+            return {'error': f"Nothing was changed: {wg['error']}."}
+        clash = self._wireguard_clash(wg, mgmt_net)
+        if clash:
+            return {'error': clash}
+        script_path = ('flash/' if wan['has_flash'] else '') + self.AFTER_RESET_SCRIPT
+        script = self.build_after_reset_script(wan, wan_interface, script_path, mgmt_net)
+        res = mikrotik.factory_reset_keeping_access(script_path, script)
+        if not res.get('success'):
+            return {'error': f"Reset not started: {res.get('error')}"}
+
+        router.provisioned = False
+        router.provisioned_at = None
+        router.expired_portal_enabled = False
+        router.last_user_sync = None
+        router.save(update_fields=['provisioned', 'provisioned_at', 'expired_portal_enabled', 'last_user_sync'])
+        PPPoESecret.objects.filter(router=router).update(synced_to_router=False, portal_address=None,
+                                                          portal_since=None)
+        HotspotUser.objects.filter(router=router).update(synced_to_router=False)
+        ActiveSession.objects.filter(router=router).delete()
+        StaticQueueCounter.objects.filter(router=router).delete()
+        logger.info(f"{router.name} factory reset (users and portal access kept); backup in {saved}")
+        return {
+            'success': True,
+            'backup': saved,
+            # The WAN is automatic (DHCP) after the reset; a static one may
+            # come back on another address unless the uplink reserves it.
+            'was_static_wan': ', '.join(wan['addresses']) if not wan['dhcp'] and wan['addresses'] else '',
+            'management': f'{mgmt_net[1]} on {mgmt_net}',
+            'hotspot_files_removed': res.get('hotspot_files_removed', 0),
+            'wireguard_kept': ', '.join(i.get('name', '') for i in wg.get('interfaces', [])),
+        }
+
+    @staticmethod
+    def _save_reset_backup(router, backup):
+        """The pre-reset backup, kept in the backup volume next to the
+        scheduled backups (BACKUP_DIR/router-resets/...)."""
+        import re as _re
+        from apps.backups.runner import backup_dir
+        stamp = timezone.localtime().strftime('%Y%m%d-%H%M%S')
+        slug = _re.sub(r'[^a-z0-9]+', '-', router.name.lower()).strip('-') or 'router'
+        folder = backup_dir() / 'router-resets' / f'{slug}-{router.pk}-{stamp}'
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, data in backup['files'].items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(data)
+        return str(folder)
+
+    def disable_expired_portal(self, router):
+        """Turn the renewal portal off on `router`: parked customers go back
+        to a plain disabled secret, then the router-side setup is removed."""
+        from apps.network.services import renew_portal as rp
+
+        mikrotik = MikroTikService(host=router.ip_address, username=router.username, password=router.password,
+                                   port=router.port, use_ssl=router.use_ssl)
+        failed = []
+        for secret in PPPoESecret.objects.filter(router=router, portal_address__isnull=False):
+            self._unpark_from_portal(secret, mikrotik)
+            # Off the portal profile (so it can be removed); a renewal sets
+            # the plan's profile again.
+            res = mikrotik.update_pppoe_secret(secret.username, profile='default', disabled='yes')
+            if not res['success']:
+                failed.append(f"{secret.username}: {res.get('error')}")
+            mikrotik.disconnect_pppoe_session(secret.username)
+            secret.profile = 'default'
+            secret.save(update_fields=['portal_address', 'portal_since', 'profile', 'updated_at'])
+        res = mikrotik.remove_expired_portal(comment_prefix=rp.COMMENT_PREFIX, profile_name=rp.PROFILE_NAME,
+                                             proxy_port=settings.MIKROTIK_EXPIRED_PROXY_PORT)
+        router.expired_portal_enabled = False
+        router.save(update_fields=['expired_portal_enabled'])
+        if not res.get('success'):
+            return {'error': res.get('error'), 'failed': failed}
+        return {'success': True, 'removed_count': res['removed_count'], 'notes': res['notes'], 'failed': failed}
+
     def _activate_pppoe(self, customer, plan, router, mikrotik, profile_name=None):
         profile_name = profile_name or self._pppoe_profile_for(customer, plan)
         pppoe_secret, created = PPPoESecret.objects.get_or_create(
@@ -476,6 +944,13 @@ class NetworkAutomation:
             pppoe_secret.password = customer.pppoe_password or customer.username
             pppoe_secret.status = 'enabled'
 
+        # Back from the renewal portal: drop its redirect and parked address.
+        # needs_update forces the reconnect below, which is what actually
+        # moves the customer off the walled-off session.
+        if pppoe_secret.portal_address:
+            self._unpark_from_portal(pppoe_secret, mikrotik)
+            needs_update = True
+
         pppoe_secret.router = router
         pppoe_secret.synced_to_router = True
         pppoe_secret.save()
@@ -504,7 +979,9 @@ class NetworkAutomation:
             password=router.password, port=router.port, use_ssl=router.use_ssl
         )
         lookup = previous_username or pppoe_secret.username
-        disabled = 'no' if pppoe_secret.status == 'enabled' else 'yes'
+        # A parked (renewal portal) secret is 'disabled' for billing but must
+        # stay enabled on the router, or the customer can't reach the portal.
+        disabled = 'no' if pppoe_secret.status == 'enabled' or pppoe_secret.portal_address else 'yes'
         res = mikrotik.update_pppoe_secret(
             lookup, name=pppoe_secret.username, password=pppoe_secret.password,
             profile=pppoe_secret.profile, disabled=disabled,
@@ -541,7 +1018,16 @@ class NetworkAutomation:
         secret.username = username or customer.username
         secret.password = password or customer.username
         secret.save(update_fields=['username', 'password'])
-        return {**self.push_pppoe_secret(secret, previous_username=previous_username), 'synced': True}
+        result = {**self.push_pppoe_secret(secret, previous_username=previous_username), 'synced': True}
+        # Their router must get the new login too, or it dials with the
+        # old one and they're offline: queued for the one linked over
+        # TR-069 (see apps.tr069), if any.
+        from apps.tr069.models import CPEDevice
+        if CPEDevice.objects.filter(customer=customer).exists():
+            from django.db import transaction
+            from apps.tr069.tasks import push_pppoe_for_customer
+            transaction.on_commit(lambda: _queue(push_pppoe_for_customer, customer.pk))
+        return result
 
     def _activate_hotspot(self, customer, plan, router, mikrotik, profile_name=None):
         profile_name = profile_name or (
@@ -816,11 +1302,12 @@ class NetworkAutomation:
             host=router.ip_address, username=username or router.username,
             password=password or router.password, port=router.port, use_ssl=router.use_ssl
         )
+        listed = mikrotik.list_interfaces()
         res = mikrotik.get_provisioning_snapshot(
             interface=interface,
             pool_names=['hotspot_pool', 'pppoe_pool'],
             profile_names=['default', 'hotspot_profile'],
-            bridge_ports=settings.MIKROTIK_PROVISION_BRIDGE_PORTS,
+            bridge_ports=self.provision_bridge_ports(listed.get('interfaces') or []),
         )
         if res.get('success'):
             router.pre_provision_snapshot = res['snapshot']
@@ -828,17 +1315,46 @@ class NetworkAutomation:
             router.save(update_fields=['pre_provision_snapshot', 'pre_provision_snapshot_at'])
         return res
 
+    # Interface types that are a real port a customer can be on (RouterOS
+    # reports SFP cages as "ether"; "wlan" is the old wireless package,
+    # "wifi" the new one).
+    PHYSICAL_PORT_TYPES = ('ether', 'wlan', 'wifi', 'wifiwave2')
+
+    @staticmethod
+    def _port_sort_key(name):
+        import re as _re
+        m = _re.match(r'^([a-z-]*?)(\d+)', name or '')
+        kind = {'ether': 0, 'sfp': 1, 'sfp-sfpplus': 1, 'combo': 1, 'wlan': 2, 'wifi': 2}.get(m.group(1) if m else '', 3)
+        return (kind, m.group(1) if m else name, int(m.group(2)) if m else 0)
+
+    def provision_bridge_ports(self, interfaces):
+        """
+        The ports provisioning puts on the hotspot bridge, from the
+        router's own interface list: every physical port except the
+        internet one (ether1) and the management one(s) (ether2) --
+        ether3 up to however many the model has, SFP and Wi-Fi included.
+        A fixed MIKROTIK_PROVISION_BRIDGE_PORTS overrides this (only the
+        listed ports that exist).
+        """
+        names = {i.get('name') for i in interfaces}
+        if settings.MIKROTIK_PROVISION_BRIDGE_PORTS:
+            return [p for p in settings.MIKROTIK_PROVISION_BRIDGE_PORTS if not names or p in names]
+        keep = {settings.MIKROTIK_WAN_INTERFACE, *settings.MIKROTIK_MANAGEMENT_PORTS}
+        ports = [i['name'] for i in interfaces
+                 if i.get('type') in self.PHYSICAL_PORT_TYPES and i.get('name') and i['name'] not in keep]
+        return sorted(ports, key=self._port_sort_key)
+
     def provision_router(self, router, username=None, password=None, portal_url=None):
         """
         Bootstrap a freshly-added router so it's ready to serve Hotspot and
         PPPoE connections: creates settings.MIKROTIK_PROVISION_INTERFACE as a
-        bridge (if missing), enslaves settings.MIKROTIK_PROVISION_BRIDGE_PORTS
-        to it, then sets up IP pools, DHCP, NAT, Hotspot server + profile,
-        PPPoE server, walled garden, the Hotspot login.html redirect to the
+        bridge (if missing), puts every hotspot port on it
+        (provision_bridge_ports: all physical ports but ether1 and ether2),
+        then sets up IP pools, DHCP, NAT, Hotspot server + profile, PPPoE
+        server, walled garden, the Hotspot login.html redirect to the
         external captive portal, and existing billing-plan profiles -- all
-        bound to that one bridge. Ports left out of
-        MIKROTIK_PROVISION_BRIDGE_PORTS (WAN, a reserved management port,
-        etc.) are never touched.
+        bound to that one bridge. The internet port (ether1) and the
+        management port (ether2) are never touched.
 
         username/password, if given, override the router's stored
         credentials for this run, and are persisted to the router once a
@@ -911,15 +1427,20 @@ class NetworkAutomation:
         # plan's speed cap regardless of how correctly it's configured.
         step('Disable fasttrack (bypasses queue rate-limits)', mikrotik.disable_fasttrack)
 
-        existing_interface_names = set()
         interfaces_res = mikrotik.list_interfaces()
-        if interfaces_res.get('success'):
-            existing_interface_names = {i['name'] for i in interfaces_res['interfaces']}
-        for port in settings.MIKROTIK_PROVISION_BRIDGE_PORTS:
-            if existing_interface_names and port not in existing_interface_names:
-                results['success'].append(f'Skip {port} (not present on this router)')
-                continue
-            step(f'Add {port} to {interface}', mikrotik.set_bridge_port, port, interface)
+        if not interfaces_res.get('success'):
+            results['failed'].append(f"List the router's ports: {interfaces_res.get('error')}")
+        ports = self.provision_bridge_ports(interfaces_res.get('interfaces') or [])
+        if not ports:
+            results['failed'].append(f'No hotspot ports found to put on {interface}')
+        for port in ports:
+            step(f'Add {port} to {interface}', mikrotik.set_bridge_port, port, interface,
+                 comment='ISP Billing - Hotspot (port)')
+        if not settings.MIKROTIK_PROVISION_BRIDGE_PORTS:
+            results['success'].append(
+                f"Ports: {settings.MIKROTIK_WAN_INTERFACE} internet, "
+                f"{', '.join(settings.MIKROTIK_MANAGEMENT_PORTS) or 'none'} management (left as is), "
+                f"{', '.join(ports) or 'none'} hotspot")
 
         # --- Hotspot: interface IP, pool, DHCP, server profile, server ---
         step('Hotspot interface address', mikrotik.add_interface_address,
@@ -963,16 +1484,8 @@ class NetworkAutomation:
         # dst-host walled-garden entries only match DNS lookups -- a bare IP
         # (no DNS involved) needs a dst-address entry instead, or it's simply
         # never matched and the portal stays unreachable to new clients.
-        walled_garden_hosts = set(settings.MIKROTIK_WALLED_GARDEN_HOSTS)
-        portal_host = urlparse(router.portal_url).hostname
-        if portal_host:
-            walled_garden_hosts.add(portal_host)
-        for host in walled_garden_hosts:
-            try:
-                ipaddress.ip_address(host)
-                step(f'Walled garden ({host})', mikrotik.add_walled_garden_ip, host, comment='ISP Billing - Portal')
-            except ValueError:
-                step(f'Walled garden ({host})', mikrotik.add_walled_garden_host, host, comment='ISP Billing - Portal')
+        for label, res in self._ensure_portal_walled_garden(mikrotik, router):
+            step(label, lambda r=res: r)
 
         # --- Push existing billing-plan profiles so plans are sellable immediately ---
         plan_sync = self.sync_all_profiles(router=router)
@@ -1004,7 +1517,48 @@ class NetworkAutomation:
         )
         if not result.get('success'):
             return {'error': result.get('error')}
+        # The page only redirects to the portal; without the portal's host in
+        # the walled garden an unpaid phone can't follow that redirect and
+        # sees "site can't be reached". Re-asserted here too (not only on a
+        # full Provision) because this button is what people press after
+        # changing the portal URL.
+        failed = [f"{label}: {res.get('error')}"
+                  for label, res in self._ensure_portal_walled_garden(mikrotik, router)
+                  if not res.get('success')]
+        if failed:
+            result['walled_garden_errors'] = failed
         return result
+
+    WALLED_GARDEN_COMMENT = 'ISP Billing - Portal'
+
+    @staticmethod
+    def walled_garden_host(value):
+        """'https://portal.example.net/portal' or 'portal.example.net/portal'
+        -> 'portal.example.net'. RouterOS matches dst-host against the host
+        name only (the path is a separate field), so an entry with a path or
+        scheme in it is accepted but never matches -- 0 hits, portal blocked."""
+        value = (value or '').strip()
+        if '://' in value:
+            return urlparse(value).hostname or ''
+        return value.split('/')[0].rsplit(':', 1)[0] if value.count(':') <= 1 else value
+
+    def _ensure_portal_walled_garden(self, mikrotik, router):
+        """Walled-garden the portal's host plus MIKROTIK_WALLED_GARDEN_HOSTS.
+        Returns [(label, result), ...]."""
+        hosts = {self.walled_garden_host(h) for h in settings.MIKROTIK_WALLED_GARDEN_HOSTS}
+        hosts.add(urlparse(router.portal_url or '').hostname or '')
+        out = []
+        for host in sorted(h for h in hosts if h):
+            # dst-host entries only match DNS lookups -- a bare IP (no DNS
+            # involved) needs a dst-address entry instead, or it's never
+            # matched and the portal stays unreachable to new clients.
+            try:
+                ipaddress.ip_address(host)
+                res = mikrotik.add_walled_garden_ip(host, comment=self.WALLED_GARDEN_COMMENT)
+            except ValueError:
+                res = mikrotik.add_walled_garden_host(host, comment=self.WALLED_GARDEN_COMMENT)
+            out.append((f'Walled garden ({host})', res))
+        return out
 
     # Shared comment prefix so enable/disable find and remove exactly the
     # rules this feature added, never anything an admin configured by hand.

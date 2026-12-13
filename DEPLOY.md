@@ -236,7 +236,14 @@ ssh-copy-id USER@NEW_HOST
 The old host defaults to production; override it with `OLD_HOST=... OLD_USER=...`. Other tenants (`companies/*`)
 are not moved by the script.
 
-**Restore when the old host is gone:**
+**Restore from the web page:** Settings → Backups → *Restore from a backup* → upload the archive (or the ↺ button
+on a backup still on the server), enter the passphrase, type `RESTORE`. It runs `restore_backup` + `migrate` in a
+background process (`manage.py restore_job`), with the API in maintenance mode (503) and the Celery workers paused
+until it finishes; progress is polled by a random token, since the staff accounts change mid-restore. Every
+archive also contains the full guide as `RESTORE.md` (and `/backups/HOW-TO-RESTORE.md` is refreshed each run).
+Uploads up to 4 GB are allowed on `/api/backups/restore/` only (nginx); bigger than that, use the commands below.
+
+**Restore when the old host is gone (command line):**
 
 ```bash
 ./deploy_fresh.sh                                   # on the new host (set PI_HOST first); restore .env.prod from

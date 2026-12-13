@@ -1,7 +1,8 @@
 from datetime import timedelta
 from unittest.mock import patch
 
-from django.test import TestCase
+from cryptography.fernet import Fernet
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -159,6 +160,21 @@ class SavannaDashboardDataTests(TestCase):
         # pending is still open, so 2 of 3 finished prompts were paid
         self.assertEqual(data['stk_success_rate'], 66.7)
 
+    def test_month_revenue_is_compared_with_the_same_days_of_last_month(self):
+        local = timezone.localtime()
+        start = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        last_start = (start - timedelta(days=1)).replace(day=1)
+        for amount, when in ((300, local - timedelta(minutes=1)),                 # this month
+                             (200, last_start + timedelta(minutes=1)),            # last month, same stretch
+                             (999, start - timedelta(minutes=1))):                # last month, after that point
+            t = self.pay(amount)
+            self.Transaction.objects.filter(pk=t.pk).update(created_at=when)
+        data = self.client.get('/api/analytics/dashboard/').data
+        self.assertEqual(float(data['monthly_revenue']), 300.0)
+        self.assertEqual(data['avg_ticket_month'], 300.0)
+        if local - start < start - last_start:  # always, except the last moments of a long month
+            self.assertEqual(data['revenue_prev_month_to_date'], 200.0)
+
     def test_payments_feed_section_is_masked_and_light(self):
         self.pay(2500, mpesa_receipt_number='SKC4H7XQ2P', mpesa_phone_number='254722618418')
         data = self.client.get('/api/analytics/dashboard/extra/', {'section': 'payments'}).data
@@ -311,3 +327,215 @@ class PaymentsPageTests(TestCase):
         self.assertEqual(data['count'], 2)
         self.assertEqual(data['amount_total'], 2550.0)
         self.assertEqual(data['unassigned'], 1)
+
+
+class FupClientsViewTests(TestCase):
+    def setUp(self):
+        for target in ('apps.billing.signals.sync_plan_to_routers.delay', 'apps.billing.signals.network_automation'):
+            patcher = patch(target)
+            self.addCleanup(patcher.stop)
+            patcher.start()
+        from apps.billing.models import Subscription, UsageRecord
+        plan = BillingPlan.objects.create(
+            name='Home 10', service_type='pppoe', download_speed=10, upload_speed=10, price='1000.00',
+            mikrotik_profile='home10', fup_limit_gb=100, fup_download_speed=3, fup_upload_speed=3,
+        )
+        now = timezone.now()
+        gb = 1024 ** 3
+
+        def sub(username, used_gb, fup):
+            customer = Customer.objects.create(username=username, service_type='pppoe', phone_number='0722618418')
+            s = Subscription.objects.create(customer=customer, plan=plan, expiry_date=now + timedelta(days=20),
+                                            fup_applied=fup)
+            UsageRecord.objects.create(customer=customer, subscription=s, upload_bytes=used_gb * gb // 4,
+                                       download_bytes=used_gb * gb * 3 // 4, start_time=now)
+            return s
+
+        sub('heavy', 140, True)
+        sub('over', 104, True)
+        sub('light', 20, False)  # under the limit, not throttled: not listed
+
+    def _get(self, role):
+        user = Customer.objects.create_user(username=f'staff-{role}', password='x', role=role, is_staff=True)
+        client = APIClient()
+        client.force_authenticate(user)
+        return client.get('/api/analytics/fup-clients/')
+
+    def test_lists_throttled_pppoe_clients_highest_first(self):
+        res = self._get('admin')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual([r['username'] for r in res.data['results']], ['heavy', 'over'])
+        heavy = res.data['results'][0]
+        self.assertEqual((heavy['used_gb'], heavy['fup_limit_gb'], heavy['percent']), (140.0, 100, 140.0))
+        self.assertEqual((heavy['throttled_to'], heavy['normal_speed']), ('3M/3M', '10M/10M'))
+        self.assertEqual(heavy['phone'], '0722 ••• 418')
+
+    def test_sales_and_technicians_can_see_it(self):
+        for role in ('sales', 'technician'):
+            self.assertEqual(self._get(role).status_code, 200, role)
+
+    def test_subscribers_cannot(self):
+        client = APIClient()
+        client.force_authenticate(Customer.objects.create(username='someone'))
+        self.assertEqual(client.get('/api/analytics/fup-clients/').status_code, 403)
+
+
+class HotspotLocationReportTests(TestCase):
+    def setUp(self):
+        for target in ('apps.billing.signals.sync_plan_to_routers.delay', 'apps.billing.signals.network_automation'):
+            patcher = patch(target)
+            self.addCleanup(patcher.stop)
+            patcher.start()
+        from apps.billing.models import Subscription, Transaction, UsageRecord
+        from apps.network.models import HotspotLocation, Router
+        self.router = Router.objects.create(name='Town', ip_address='10.0.0.1', username='u', password='p')
+        HotspotLocation.objects.create(router=self.router, hotspot_server='hs-market', name='Market')
+        plan = BillingPlan.objects.create(name='Daily 50', service_type='hotspot', download_speed=5, upload_speed=5,
+                                          price='50.00', mikrotik_profile='daily50')
+        now = timezone.now()
+        gb = 1024 ** 3
+
+        def buyer(username, server, amount, used=True):
+            customer = Customer.objects.create(username=username, service_type='hotspot')
+            sub = Subscription.objects.create(customer=customer, plan=plan, expiry_date=now + timedelta(days=1))
+            if amount:
+                Transaction.objects.create(customer=customer, subscription=sub, transaction_id=f'T-{username}',
+                                           amount=amount, status='completed')
+            if used:
+                UsageRecord.objects.create(customer=customer, subscription=sub, download_bytes=2 * gb,
+                                           start_time=now, nas_ip_address='10.0.0.1', hotspot_server=server)
+            return customer
+
+        buyer('amina', 'hs-market', '50.00')
+        buyer('otieno', 'hs-market', '50.00')
+        buyer('kevin', 'hs-stage', '100.00')   # spot not named yet
+        buyer('later', '', '50.00', used=False)  # bought, not used yet
+
+        # A voucher redeemed and used at the stage.
+        vcustomer = buyer('wanjiku', 'hs-stage', None)
+        batch = VoucherBatch.objects.create(plan=plan, quantity=1)
+        Voucher.objects.create(code='ABC123', plan=plan, batch=batch, status='used', used_by=vcustomer,
+                               used_at=now - timedelta(minutes=1))
+
+        self.admin = Customer.objects.create_user(username='boss', password='x', role='admin', is_staff=True)
+
+    def _get(self, user=None):
+        client = APIClient()
+        client.force_authenticate(user or self.admin)
+        return client.get('/api/analytics/hotspot-locations/')
+
+    def test_sales_usage_and_vouchers_per_spot(self):
+        res = self._get()
+        self.assertEqual(res.status_code, 200, res.data)
+        spots = {r['name']: r for r in res.data['results']}
+        market, stage = spots['Market'], spots['Town · hs-stage']
+        self.assertTrue(market['named'])
+        self.assertFalse(stage['named'])
+        self.assertEqual((market['users'], market['data_gb'], market['sales_count'], market['sales_amount']),
+                         (2, 4.0, 2, 100.0))
+        self.assertEqual((stage['users'], stage['sales_count'], stage['sales_amount']), (2, 1, 100.0))
+        self.assertEqual((stage['voucher_count'], stage['voucher_value'], stage['total_value']), (1, 50.0, 150.0))
+        self.assertEqual(res.data['not_used_yet']['sales_count'], 1)
+
+    def test_technicians_cannot_see_the_money(self):
+        tech = Customer.objects.create_user(username='tech', password='x', role='technician', is_staff=True)
+        self.assertEqual(self._get(tech).status_code, 403)
+
+
+@override_settings(NOTIFICATIONS_ENCRYPTION_KEY=Fernet.generate_key().decode())
+class HotspotSaleAtPurchaseTests(TestCase):
+    """Two spots on one router port and hotspot server, told apart by their
+    access points: a sale goes where the buyer's phone was when paying."""
+
+    def setUp(self):
+        for target in ('apps.billing.signals.sync_plan_to_routers.delay', 'apps.billing.signals.network_automation'):
+            patcher = patch(target)
+            self.addCleanup(patcher.stop)
+            patcher.start()
+        from apps.billing.models import Subscription, Transaction, UsageRecord
+        from apps.network.models import AccessPoint, HotspotLocation, Router, WifiSighting
+        router = Router.objects.create(name='Town', ip_address='10.0.0.1', username='u', password='p')
+        market = HotspotLocation.objects.create(router=router, name='Market')
+        stage = HotspotLocation.objects.create(router=router, name='Stage')
+        ap_market = AccessPoint.objects.create(location=market, name='NS Market', ip_address='10.0.1.20',
+                                               username='ubnt', password='x')
+        ap_stage = AccessPoint.objects.create(location=stage, name='NS Stage', ip_address='10.0.1.21',
+                                              username='ubnt', password='x')
+        plan = BillingPlan.objects.create(name='Daily 50', service_type='hotspot', download_speed=5, upload_speed=5,
+                                          price='50.00', mikrotik_profile='daily50')
+        now = timezone.now()
+        phone = 'AA:BB:CC:DD:EE:01'
+        # Paid at the market...
+        WifiSighting.objects.create(access_point=ap_market, mac_address=phone, first_seen=now - timedelta(minutes=5),
+                                    last_seen=now + timedelta(minutes=1))
+        customer = Customer.objects.create(username='amina', service_type='hotspot', hotspot_mac_address=phone)
+        sub = Subscription.objects.create(customer=customer, plan=plan, expiry_date=now + timedelta(days=1))
+        Transaction.objects.create(customer=customer, subscription=sub, transaction_id='T1', amount='50.00',
+                                   status='completed')
+        # ...then walked to the stage and used it all there.
+        UsageRecord.objects.create(customer=customer, subscription=sub, download_bytes=1024 ** 3, start_time=now,
+                                   nas_ip_address='10.0.0.1', hotspot_server='hotspot1', access_point=ap_stage)
+        self.admin = Customer.objects.create_user(username='boss', password='x', role='admin', is_staff=True)
+
+    def test_sale_follows_the_phone_usage_follows_the_access_point(self):
+        client = APIClient()
+        client.force_authenticate(self.admin)
+        res = client.get('/api/analytics/hotspot-locations/')
+        spots = {r['name']: r for r in res.data['results']}
+        self.assertEqual((spots['Market']['sales_count'], spots['Market']['sales_at_purchase']), (1, 1))
+        self.assertEqual((spots['Market']['data_gb'], spots['Stage']['data_gb']), (0, 1.0))
+        self.assertEqual(spots['Stage']['sales_count'], 0)
+        self.assertEqual(spots['Market']['access_points'], ['NS Market'])
+
+
+@override_settings(NOTIFICATIONS_ENCRYPTION_KEY=Fernet.generate_key().decode())
+class HotspotSpotDevicesTests(TestCase):
+    def setUp(self):
+        for target in ('apps.billing.signals.sync_plan_to_routers.delay', 'apps.billing.signals.network_automation'):
+            patcher = patch(target)
+            self.addCleanup(patcher.stop)
+            patcher.start()
+        from apps.billing.models import Subscription, Transaction, UsageRecord
+        from apps.network.models import AccessPoint, ActiveSession, HotspotLocation, Router, WifiSighting
+        router = Router.objects.create(name='Town', ip_address='10.0.0.1', username='u', password='p')
+        self.spot = HotspotLocation.objects.create(router=router, name='Test Spot')
+        ap = AccessPoint.objects.create(location=self.spot, name='Test NS', ip_address='10.5.90.115',
+                                        username='ubnt', password='x')
+        plan = BillingPlan.objects.create(name='Daily 50', service_type='hotspot', download_speed=5, upload_speed=5,
+                                          price='50.00', mikrotik_profile='daily50')
+        now = timezone.now()
+        buyer = Customer.objects.create(username='0722_EE01', first_name='Amina', service_type='hotspot',
+                                        hotspot_mac_address='aa:bb:cc:dd:ee:01', phone_number='0722618418')
+        sub = Subscription.objects.create(customer=buyer, plan=plan, expiry_date=now + timedelta(hours=20))
+        Transaction.objects.create(customer=buyer, subscription=sub, transaction_id='T1', amount='50.00',
+                                   status='completed')
+        UsageRecord.objects.create(customer=buyer, subscription=sub, download_bytes=3 * 1024 ** 3, start_time=now)
+        for mac in ('AA:BB:CC:DD:EE:01', 'AA:BB:CC:DD:EE:02'):  # the second hasn't bought
+            WifiSighting.objects.create(access_point=ap, mac_address=mac, first_seen=now - timedelta(minutes=30),
+                                        last_seen=now)
+        ActiveSession.objects.create(customer=buyer, router=router, session_type='hotspot', session_id='*1',
+                                     username='0722_EE01', ip_address='10.5.50.9', mac_address='AA:BB:CC:DD:EE:01',
+                                     hotspot_server='hotspot1', start_time=now, download_bytes=5 * 1024 ** 2)
+        self.admin = Customer.objects.create_user(username='boss', password='x', role='admin', is_staff=True)
+
+    def test_devices_matched_to_their_plan_data_and_money(self):
+        client = APIClient()
+        client.force_authenticate(self.admin)
+        res = client.get('/api/analytics/hotspot-locations/devices/', {'spot': f'loc-{self.spot.pk}'})
+        self.assertEqual(res.status_code, 200, res.data)
+        first, second = res.data['results']
+        self.assertEqual((first['mac'], first['signed_in'], first['access_point']), ('AA:BB:CC:DD:EE:01', True, 'Test NS'))
+        self.assertEqual((first['customer']['name'], first['plan']['name'], first['plan']['active']),
+                         ('Amina', 'Daily 50', True))
+        self.assertEqual((first['plan']['data_used_gb'], first['paid_in_range']), (3.0, 50.0))
+        self.assertEqual((second['mac'], second['customer'], second['signed_in']), ('AA:BB:CC:DD:EE:02', None, False))
+
+    def test_report_has_a_key_per_row_and_a_daily_trend(self):
+        client = APIClient()
+        client.force_authenticate(self.admin)
+        res = client.get('/api/analytics/hotspot-locations/')
+        self.assertTrue(all(r['key'] for r in res.data['results']))
+        self.assertEqual(res.data['trend']['bucket'], 'day')
+        self.assertEqual(len(res.data['trend']['points']), 30)
+        today = res.data['trend']['points'][-1]['values']
+        self.assertEqual(sum(today.values()), 50.0)

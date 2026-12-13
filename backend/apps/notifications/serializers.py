@@ -32,6 +32,7 @@ class NotificationSettingsSerializer(serializers.ModelSerializer):
             'telegram_bot_token_is_set', 'telegram_webhook_secret_is_set',
             'admin_phones', 'admin_emails', 'admin_phone_channels', 'confirmation_service_types', 'admin_event_emails', 'daily_report_enabled', 'confirmation_channels', 'confirmation_sms_fallback', 'reminder_enabled', 'reminder_days_before', 'reminder_every_days', 'reminder_on_expiry_day', 'reminder_hour', 'reminder_service_types', 'reminder_channels', 'reminder_sms_fallback', 'reminder_schedule', 'sales_phones', 'sales_emails', 'expired_followup_enabled', 'expired_followup_hour', 'superadmin_recipients',
             'usage_alerts_enabled', 'usage_alert_thresholds', 'usage_alert_service_types', 'usage_alert_channels', 'daily_fup_notify',
+            'welcome_enabled', 'welcome_channels', 'welcome_sms_fallback',
             'email_enabled', 'smtp_provider', 'smtp_host', 'smtp_port', 'smtp_security',
             'smtp_username', 'smtp_password', 'smtp_password_is_set', 'email_from_address', 'email_from_name',
             'updated_at',
@@ -127,6 +128,14 @@ class NotificationSettingsSerializer(serializers.ModelSerializer):
         channels = [c for c in NotificationSettings._split(value) if c in ('sms', 'whatsapp', 'email')]
         if not channels:
             raise serializers.ValidationError('Choose at least one channel for confirmations.')
+        return ','.join(dict.fromkeys(channels))
+
+    def validate_welcome_channels(self, value):
+        # Telegram is allowed here (unlike confirmations): a customer who
+        # linked a chat while registering should get their login there too.
+        channels = [c for c in NotificationSettings._split(value) if c in ('sms', 'whatsapp', 'telegram', 'email')]
+        if not channels:
+            raise serializers.ValidationError('Choose at least one channel for the welcome message.')
         return ','.join(dict.fromkeys(channels))
 
     def validate_admin_phone_channels(self, value):

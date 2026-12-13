@@ -45,6 +45,9 @@ def email_superadmins_on_new_pppoe_customer(sender, instance, created, **kwargs)
     """
     if not created or instance.is_staff or instance.service_type not in ('pppoe', 'both'):
         return
+    from django.conf import settings
+    if (instance.username or '').startswith(settings.LOADTEST_PREFIX):
+        return  # a load test's temporary account, not a customer
     from django.db import transaction
     from apps.notifications.admin_emails import email_new_pppoe_customer, new_customer_emails_suppressed
     if new_customer_emails_suppressed():

@@ -96,7 +96,9 @@ class BackupTests(TransactionTestCase):
         from apps.backups.routers import backup_router
         scripts, files = MagicMock(), MagicMock()
         scripts.get.return_value = [{}]
-        files.get.side_effect = lambda **q: [{}] if q else [
+        files.get.side_effect = lambda **q: [{}]
+        # The file list is read with only .id/name/size (list_router_files).
+        files.call.return_value = [
             {'id': '*1', 'name': 'isp-billing-export.rsc', 'size': '10'},
             {'id': '*2', 'name': 'isp-billing.backup', 'size': '20'}]
         resources = {'/system/script': scripts, '/file': files,
@@ -337,3 +339,96 @@ class BackupTests(TransactionTestCase):
             self.assertEqual(client.post('/api/backups/').status_code, 201)
             self.assertEqual(client.post('/api/backups/').status_code, 409)
         self.assertEqual(client.get('/api/backups/migration-check/', {'skip_routers': 1}).status_code, 200)
+
+
+@override_settings(BACKUP_DIR=tempfile.mkdtemp(prefix='isp-restore-test-'), NOTIFICATIONS_ENCRYPTION_KEY=Fernet.generate_key().decode(),
+                   MEDIA_ROOT=tempfile.mkdtemp(), WHATSAPP_AUTH_BACKUP_DIR='/nonexistent')
+class RestoreTests(TransactionTestCase):
+    """The restore guide ships with every backup; a backup can be uploaded and restored from the page."""
+
+    def setUp(self):
+        from django.conf import settings
+        self.root = Customer.objects.create(username='root', is_staff=True, is_superuser=True)
+        cfg = BackupSettings.load()
+        cfg.include_routers = False
+        cfg.save()
+        self.client = APIClient()
+        self.client.force_authenticate(self.root)
+        self.dir = Path(settings.BACKUP_DIR)
+        self.addCleanup(lambda: (self.dir / '.restore-in-progress').unlink(missing_ok=True))
+
+    def upload(self, data=b'\x1f\x8b' + b'0' * 64, confirm='restore', name='isp-backup-x.tar.gz'):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        return self.client.post('/api/backups/restore/', {
+            'file': SimpleUploadedFile(name, data), 'confirm': confirm, 'passphrase': 'pp',
+        }, format='multipart')
+
+    def test_archive_and_backup_folder_carry_the_guide(self):
+        from apps.backups import runner
+        b = runner.run(Backup.objects.create(kind='manual'))
+        self.assertEqual(b.status, 'partial', b.error)  # unencrypted -> secrets left out warning
+        with tarfile.open(self.dir / b.filename) as tar:
+            guide = tar.extractfile('RESTORE.md').read().decode()
+        self.assertIn('How to restore', guide)
+        self.assertIn('not encrypted', guide)
+        self.assertIn('Customers:', guide)  # this backup's own counts
+        self.assertTrue((self.dir / 'HOW-TO-RESTORE.md').exists())
+        res = self.client.get('/api/backups/restore-guide/')
+        self.assertEqual(res.status_code, 200)
+        self.assertIn('attachment', res['Content-Disposition'])
+
+    def test_upload_checks_confirmation_and_file_type(self):
+        with patch('apps.backups.restore.subprocess.Popen') as popen:
+            self.assertEqual(self.upload(confirm='yes').status_code, 400)
+            self.assertEqual(self.upload(data=b'PK\x03\x04 a zip').status_code, 400)
+            popen.assert_not_called()
+
+    def test_upload_starts_job_maintenance_mode_and_public_status(self):
+        with patch('apps.backups.restore.subprocess.Popen') as popen:
+            res = self.upload()
+        self.assertEqual(res.status_code, 202, res.data)
+        token = res.data['token']
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0][-2:], ['restore_job', token])
+        self.assertEqual(kwargs['env']['BACKUP_PASSPHRASE'], 'pp')
+        self.assertNotIn('pp', ' '.join(args[0]))  # never on the command line
+        # The rest of the API is in maintenance mode; the progress endpoint works without a login.
+        self.assertEqual(self.client.get('/api/backups/').status_code, 503)
+        anon = APIClient()
+        status = anon.get(f'/api/backups/restore/{token}/')
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.data['state'], 'running')
+        self.assertNotIn('source', status.data)
+        self.assertEqual(anon.get('/api/backups/restore/not-a-real-token/').status_code, 404)
+        with patch('apps.backups.restore.subprocess.Popen'):
+            self.assertEqual(self.upload().status_code, 409)
+
+    def test_job_runs_restore_then_migrate_and_resumes(self):
+        from apps.backups import restore
+        with patch('apps.backups.restore.subprocess.Popen'):
+            token = self.upload().data['token']
+        calls = []
+        with patch('apps.backups.restore._pause_workers', return_value=True), \
+             patch('apps.backups.restore._resume_workers') as resume, \
+             patch('django.core.management.call_command', side_effect=lambda name, *a, **k: calls.append(name)):
+            restore.run_job(token)
+        self.assertEqual(calls, ['restore_backup', 'migrate'])
+        resume.assert_called_once()
+        self.assertIsNone(restore.restore_in_progress())
+        data = restore.read_status(token)
+        self.assertEqual(data['state'], 'done')
+        self.assertFalse(list(restore.job_dir(token).glob('*.tar.gz')))  # the uploaded copy is removed
+        self.assertEqual(self.client.get('/api/backups/').status_code, 200)
+
+    def test_failed_job_reports_error_and_leaves_maintenance(self):
+        from django.core.management.base import CommandError
+        from apps.backups import restore
+        with patch('apps.backups.restore.subprocess.Popen'):
+            token = self.upload().data['token']
+        with patch('apps.backups.restore._pause_workers', return_value=False), \
+             patch('django.core.management.call_command', side_effect=CommandError('Wrong passphrase, or the file is damaged')):
+            restore.run_job(token)
+        data = restore.read_status(token)
+        self.assertEqual(data['state'], 'failed')
+        self.assertIn('Wrong passphrase', data['error'])
+        self.assertIsNone(restore.restore_in_progress())

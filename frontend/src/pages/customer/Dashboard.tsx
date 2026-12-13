@@ -402,7 +402,8 @@ export default function CustomerDashboard() {
                                 {upgrades.map((p) => (
                                     <button
                                         key={p.id}
-                                        onClick={() => navigate('/plans')}
+                                        // Straight to checkout, which shows the top-up (price minus what's left on the current plan).
+                                        onClick={() => navigate(`/payment?plan=${p.id}`)}
                                         className="flex w-full items-center justify-between gap-3 border-t border-border-soft py-3.5 text-left first:border-t-0"
                                     >
                                         <span className="min-w-0">

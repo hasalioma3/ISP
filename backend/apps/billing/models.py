@@ -156,6 +156,33 @@ class BillingPlan(models.Model):
             return timedelta(days=self.duration_value)
         return timedelta(days=self.duration_days)  # Fallback for bad/missing duration_unit
 
+    def expiry_from(self, start):
+        """
+        When a period of this plan starting at `start` ends. Every new,
+        renewed or switched subscription's expiry must come from here.
+
+        PPPoE periods end at midnight (23:59:59 Nairobi time) of the day the
+        duration runs out, not at the time of day they were paid: a 30-day
+        plan paid at 10:00 on 13 Dec runs to the end of 12 Jan. Every PPPoE
+        customer is then suspended in the same overnight expiry run instead
+        of in the middle of their working day, and since renewals extend
+        from the old expiry they stay on midnight from then on. Paying after
+        expiry starts a new period straight away (apply_subscription), so
+        reconnection is immediate. Hotspot plans (minutes/hours) keep exact
+        times.
+        """
+        end = start + self.get_duration_timedelta()
+        if self.service_type == 'pppoe':
+            end = end_of_local_day(end)
+        return end
+
+
+def end_of_local_day(moment):
+    """23:59:59 (Nairobi time) on the day of `moment`, as an aware datetime."""
+    from django.utils import timezone
+    local = timezone.localtime(moment)
+    return local.replace(hour=23, minute=59, second=59, microsecond=0)
+
 
 class Subscription(models.Model):
     """
@@ -192,6 +219,17 @@ class Subscription(models.Model):
     # Percentages of the plan's data cap already announced to the customer
     # (e.g. [50, 75]), so each usage alert goes out once per subscription.
     usage_alerts_sent = models.JSONField(default=list, blank=True)
+    # A hotspot free trial (FreeTrialSettings): free, so it is never
+    # credited back on a plan switch and never auto-renewed from balance.
+    is_trial = models.BooleanField(default=False)
+    # Start of the usage count that FUP, data caps and usage alerts check.
+    # Set on every renewal or plan switch (apply_subscription), which keeps
+    # the same row but must start a fresh count: before this an early
+    # renewal kept adding the old month's data to the new one, so a
+    # customer already over the FUP stayed throttled through the month they
+    # had just paid for. Null = since the subscription began. Read it
+    # through UsageRecord.objects...current_period(), never by hand.
+    usage_since = models.DateTimeField(null=True, blank=True)
     
     # Auto-renewal
     auto_renew = models.BooleanField(default=False)
@@ -214,6 +252,18 @@ class Subscription(models.Model):
     def is_expired(self):
         from django.utils import timezone
         return timezone.now() > self.expiry_date
+
+    def usage_period_start(self):
+        return self.usage_since or self.start_date
+
+    def usage_period_end(self):
+        """When the current usage count (FUP) starts over: the end of this
+        FUP period for PPPoE/static (see roll_fup_periods), else expiry."""
+        from datetime import timedelta
+        from django.conf import settings
+        if self.plan.service_type in ('pppoe', 'static'):
+            return min(self.usage_period_start() + timedelta(days=settings.FUP_PERIOD_DAYS), self.expiry_date)
+        return self.expiry_date
     
     @property
     def days_remaining(self):
@@ -292,10 +342,21 @@ class Transaction(models.Model):
         return f"{self.transaction_id} - {self.customer.username} - KES {self.amount}"
 
 
+class UsageRecordQuerySet(models.QuerySet):
+    def current_period(self):
+        """Only the records that count towards their subscription's current
+        usage period (see Subscription.usage_since). Works across many
+        subscriptions in one query."""
+        return self.filter(Q(subscription__usage_since__isnull=True)
+                           | Q(created_at__gte=F('subscription__usage_since')))
+
+
 class UsageRecord(models.Model):
     """
     Track customer data and time usage
     """
+    objects = UsageRecordQuerySet.as_manager()
+
     customer = models.ForeignKey(
         Customer,
         on_delete=models.CASCADE,
@@ -320,6 +381,14 @@ class UsageRecord(models.Model):
     # Network Information
     nas_ip_address = models.GenericIPAddressField(blank=True, null=True)
     framed_ip_address = models.GenericIPAddressField(blank=True, null=True)
+    # Hotspot usage: the router's hotspot server it came through (with
+    # nas_ip_address, which hotspot spot -- see network.HotspotLocation).
+    # Blank for PPPoE/static, and for hotspot usage recorded before this.
+    hotspot_server = models.CharField(max_length=64, blank=True, default='')
+    # The access point the device was connected to (see
+    # network.AccessPoint), when the spot's access points are polled.
+    access_point = models.ForeignKey('network.AccessPoint', on_delete=models.SET_NULL, null=True, blank=True,
+                                     related_name='+')
     
     created_at = models.DateTimeField(auto_now_add=True)
     
@@ -434,3 +503,43 @@ class Voucher(models.Model):
     
     def __str__(self):
         return f"{self.code} - {self.amount}"
+
+
+class FreeTrialSettings(models.Model):
+    """
+    Hotspot free trial, configured by an admin (Plans page): a guest on the
+    captive portal taps "Try free" and gets `minutes` of internet on
+    `plan`'s speed. Each device (MAC) and phone number may take one trial
+    every `every_days` days; 0 means only once, ever. Single row (load()).
+    """
+    enabled = models.BooleanField(default=False)
+    minutes = models.PositiveIntegerField(default=30)
+    every_days = models.PositiveIntegerField(default=1)
+    plan = models.ForeignKey(
+        BillingPlan, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+        limit_choices_to={'service_type': 'hotspot'},
+        help_text='Hotspot plan whose speed (MikroTik profile) and routers the trial uses. Its price is ignored.',
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'free_trial_settings'
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+
+class FreeTrialUse(models.Model):
+    """One free trial taken: by device and phone, for the "how often" check and the report."""
+    mac_address = models.CharField(max_length=17, db_index=True)
+    phone_number = models.CharField(max_length=15, db_index=True)
+    customer = models.ForeignKey(Customer, on_delete=models.SET_NULL, null=True, related_name='free_trials')
+    subscription = models.ForeignKey('Subscription', on_delete=models.SET_NULL, null=True, related_name='+')
+    minutes = models.PositiveIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = 'free_trial_uses'
+        ordering = ['-created_at']

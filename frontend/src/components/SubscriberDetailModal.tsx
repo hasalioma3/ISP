@@ -57,7 +57,15 @@ export default function SubscriberDetailModal({ id, onClose, initialTab = 'detai
             queryClient.invalidateQueries({ queryKey: ['subscriber', id] });
             queryClient.invalidateQueries({ queryKey: ['online-users'] });
         },
-        onError: () => toast.error('Failed to update subscriber')
+        onError: (err: any) => {
+            // Field errors come back as {field: [message]}, e.g. an invalid
+            // secondary phone number -- show the message, not a generic one.
+            const data = err.response?.data;
+            const first = data && typeof data === 'object'
+                ? (data.error || Object.values(data).flat().find((m) => typeof m === 'string'))
+                : null;
+            toast.error((first as string) || 'Failed to update subscriber');
+        }
     });
 
     const pppoeMutation = useMutation({
@@ -144,8 +152,8 @@ export default function SubscriberDetailModal({ id, onClose, initialTab = 'detai
 
     const handleSave = (e: React.FormEvent) => {
         e.preventDefault();
-        const { username, email, phone_number, first_name, last_name, service_type, address, id_number, notes, static_ip_address } = form;
-        saveMutation.mutate({ username, email, phone_number, first_name, last_name, service_type, address, id_number, notes, static_ip_address });
+        const { username, email, phone_number, secondary_phone_number, first_name, last_name, service_type, address, id_number, notes, static_ip_address } = form;
+        saveMutation.mutate({ username, email, phone_number, secondary_phone_number: secondary_phone_number || '', first_name, last_name, service_type, address, id_number, notes, static_ip_address });
     };
 
     return (
@@ -186,7 +194,8 @@ export default function SubscriberDetailModal({ id, onClose, initialTab = 'detai
                                 <Field label="Last Name" value={form.last_name} onChange={v => setForm({ ...form, last_name: v })} />
                                 <Field label="Username" value={form.username} onChange={v => setForm({ ...form, username: v })} />
                                 <Field label="Email" value={form.email} onChange={v => setForm({ ...form, email: v })} />
-                                <Field label="Phone Number" value={form.phone_number} onChange={v => setForm({ ...form, phone_number: v })} />
+                                <Field label="Phone Number (primary)" value={form.phone_number} onChange={v => setForm({ ...form, phone_number: v })} />
+                                <Field label="Secondary Phone (M-Pesa payments match it too)" value={form.secondary_phone_number || ''} onChange={v => setForm({ ...form, secondary_phone_number: v })} />
                                 <div>
                                     <label className="block text-sm font-medium text-foreground/80 mb-1">Service Type</label>
                                     <select

@@ -68,6 +68,7 @@ INSTALLED_APPS = [
     'apps.archive',
     'apps.loyalty',
     'apps.invoicing',
+    'apps.tr069',
 ]
 
 if DEBUG:
@@ -75,6 +76,8 @@ if DEBUG:
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    # First, so nothing below touches the database while a backup is being restored.
+    'apps.backups.middleware.MaintenanceMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -125,6 +128,13 @@ DATABASES = {
         conn_max_age=600
     )
 }
+# Persistent connections (above) go stale when Postgres drops them -- a db
+# container restart, or a restore from Settings -> Backups, which ends every
+# other session before pg_restore. Without this the first request on each
+# stale connection fails with "server closed the connection unexpectedly";
+# with it, Django pings the connection at the start of a request and
+# reconnects if it's gone.
+DATABASES['default']['CONN_HEALTH_CHECKS'] = True
 
 # Password validation
 AUTH_PASSWORD_VALIDATORS = [
@@ -171,7 +181,8 @@ AUTH_USER_MODEL = 'customers.Customer'
 # REST Framework Configuration
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        # SimpleJWT plus scoped tokens (the renewal portal's pass).
+        'apps.customers.authentication.ScopedJWTAuthentication',
     ],
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
@@ -288,6 +299,26 @@ WHATSAPP_SIDECAR_URL = config('WHATSAPP_SIDECAR_URL', default='http://whatsapp_s
 # that comes with QR-paired (unofficial) WhatsApp automation.
 WHATSAPP_BROADCAST_DELAY_SECONDS = config('WHATSAPP_BROADCAST_DELAY_SECONDS', default=4, cast=int)
 
+# TR-069 (GenieACS, apps/tr069). ACS_NBI_URL is GenieACS's admin API: an
+# internal Docker service name, never published -- it has no auth of its
+# own (same network-isolation-as-access-control as the WhatsApp sidecar).
+ACS_NBI_URL = config('ACS_NBI_URL', default='http://genieacs_nbi:7557')
+# What customer devices are told to connect to (shown on the CPE page for
+# technicians to type into a device's TR-069 settings), e.g.
+# http://192.168.58.252:7547 -- the Pi's address as the CPEs reach it.
+ACS_PUBLIC_URL = config('ACS_PUBLIC_URL', default='')
+# What technicians type as the device's "ACS username/password" (Huawei
+# won't save TR-069 settings without them). GenieACS accepts any by
+# default; these are just one value everyone uses, shown on the CPE page.
+ACS_USERNAME = config('ACS_USERNAME', default='acs')
+ACS_PASSWORD = config('ACS_PASSWORD', default='')
+# The login GenieACS uses to knock on a device ("connection request") so
+# a reboot / PPPoE push runs now instead of at its next periodic check-in.
+# A device never reveals its own, so the sync sets these on every device
+# once (apps.tr069.tasks.sync_cpe_devices); then GenieACS knows them.
+ACS_CR_USERNAME = config('ACS_CR_USERNAME', default='')
+ACS_CR_PASSWORD = config('ACS_CR_PASSWORD', default='')
+
 # MikroTik Configuration
 MIKROTIK_HOST = config('MIKROTIK_HOST', default='192.168.88.1')
 MIKROTIK_USERNAME = config('MIKROTIK_USERNAME', default='admin')
@@ -308,17 +339,22 @@ MIKROTIK_READ_TIMEOUT = config('MIKROTIK_READ_TIMEOUT', default=15.0, cast=float
 MIKROTIK_OFFLINE_RECHECK_SECONDS = config('MIKROTIK_OFFLINE_RECHECK_SECONDS', default=60, cast=int)
 
 # Bridge that Hotspot and PPPoE servers are bound to on every router.
-# Provisioning creates this bridge itself (if missing) and enslaves
-# MIKROTIK_PROVISION_BRIDGE_PORTS to it, so both services share one LAN-side
-# bridge without having to guess pre-existing topology per device. Ports not
-# listed here -- ether1 (WAN), ether2 and ether5 (reserved -- e.g. ether2 for
-# management access, ether5 for a second uplink/failover) -- are left exactly
-# as they are. wlan1 is only enslaved if it actually exists on the router
-# (see provision_router) since plenty of wired-only models have no radio.
+# Provisioning creates it (if missing) and puts the router's ports on it so
+# both services share one LAN-side bridge. Port roles, on every model:
+#   ether1                         internet (MIKROTIK_WAN_INTERFACE)
+#   MIKROTIK_MANAGEMENT_PORTS      management, never touched (ether2)
+#   every other physical port      hotspot/PPPoE: ether3..etherN, SFP and
+#                                  Wi-Fi -- read from the router itself, so a
+#                                  10-port model gets all 8, a 5-port one 3
+#                                  (NetworkAutomation.provision_bridge_ports).
+# MIKROTIK_PROVISION_BRIDGE_PORTS, if set, replaces the automatic list with a
+# fixed one (the old behaviour) -- leave it empty normally.
 MIKROTIK_PROVISION_INTERFACE = config('MIKROTIK_PROVISION_INTERFACE', default='hotspot_bridge')
+MIKROTIK_MANAGEMENT_PORTS = [
+    p.strip() for p in config('MIKROTIK_MANAGEMENT_PORTS', default='ether2').split(',') if p.strip()
+]
 MIKROTIK_PROVISION_BRIDGE_PORTS = [
-    p.strip() for p in config('MIKROTIK_PROVISION_BRIDGE_PORTS', default='ether3,ether4,wlan1').split(',')
-    if p.strip()
+    p.strip() for p in config('MIKROTIK_PROVISION_BRIDGE_PORTS', default='').split(',') if p.strip()
 ]
 
 # The internet-facing port, by the same ether1-as-WAN convention noted
@@ -374,6 +410,58 @@ MIKROTIK_WALLED_GARDEN_HOSTS = [
 # testing, the real domain once one is actually deployed and reachable).
 CAPTIVE_PORTAL_URL = config('CAPTIVE_PORTAL_URL', default='')
 
+# The customer sign-in page put in the login details sent to a newly
+# registered customer. Empty = CAPTIVE_PORTAL_URL's site + /login.
+CUSTOMER_PORTAL_URL = config('CUSTOMER_PORTAL_URL', default='')
+
+# Renewal portal for expired PPPoE customers (Network -> router -> "Expired
+# PPPoE renewal portal"). Instead of disabling an expired secret, the router
+# keeps it connected on a walled-off profile: each expired customer gets a
+# fixed address from MIKROTIK_EXPIRED_SUBNET (derived from their customer
+# id, so the router knows who is behind every address without asking us),
+# web traffic from those addresses goes through the router's web proxy, and
+# the proxy redirects each one to /renew with that customer's own signed
+# token -- that's how the portal can sign them in without a password.
+# The subnet must not overlap any LAN/PPPoE/hotspot subnet on the routers.
+# A /16 has room for ~65,000 customer ids; beyond that addresses wrap and
+# two expired customers could collide.
+MIKROTIK_EXPIRED_SUBNET = config('MIKROTIK_EXPIRED_SUBNET', default='10.255.0.0/16')
+MIKROTIK_EXPIRED_PROXY_PORT = config('MIKROTIK_EXPIRED_PROXY_PORT', default=8082, cast=int)
+# Enough to load the portal and approve an M-Pesa prompt, not to keep using
+# the connection for free.
+# A PPPoE/static subscription longer than this (e.g. a 3-month plan) gets
+# a fresh FUP allowance every FUP_PERIOD_DAYS, counted from when it was
+# bought -- 30, the length of a "month" in plan durations, so a 3-month
+# plan is exactly three FUP periods. See apps.network.tasks.roll_fup_periods.
+FUP_PERIOD_DAYS = config('FUP_PERIOD_DAYS', default=30, cast=int)
+
+# Load testing (apps.network.services.loadtest): the agent that plays N
+# PPPoE/hotspot customers from a Linux machine cabled to a hotspot port
+# (loadtest-agent/), and the prefix of the temporary test plans/customers
+# it creates -- everything with it is removed after a test, and it keeps
+# hotspot test accounts off every router but the one under test.
+LOADTEST_AGENT_URL = config('LOADTEST_AGENT_URL', default='')
+LOADTEST_AGENT_TOKEN = config('LOADTEST_AGENT_TOKEN', default='')
+LOADTEST_PREFIX = 'loadtest-'
+# MAC prefix of the agent's simulated customers (loadtest-agent/agent.py
+# MAC_PREFIX): their DHCP leases and hotspot hosts are removed after a test.
+LOADTEST_MAC_PREFIX = '02:15:7E'
+# Test accounts are activated on the router this many at a time (each on
+# its own API connection) -- one after another, 50 took minutes.
+LOADTEST_ACTIVATION_WORKERS = config('LOADTEST_ACTIVATION_WORKERS', default=8, cast=int)
+
+MIKROTIK_EXPIRED_RATE_LIMIT = config('MIKROTIK_EXPIRED_RATE_LIMIT', default='512k/512k')
+# Plain-HTTP host names a parked line may still fetch for real instead of
+# being redirected (comma-separated; the web proxy matches the Host header,
+# `*` wildcards allowed). For a customer's own Wi-Fi router's "am I online?"
+# check: some (e.g. Huawei) treat the redirect as "no internet" and then
+# answer every page with their own status page (192.168.8.1). Leave empty
+# unless you've seen the host in the router's web-proxy log -- each host
+# listed here also stops being a captive-portal trigger for phones.
+MIKROTIK_EXPIRED_PASSTHROUGH_HOSTS = [
+    h.strip() for h in config('MIKROTIK_EXPIRED_PASSTHROUGH_HOSTS', default='').split(',') if h.strip()
+]
+
 # RADIUS Configuration (Optional)
 RADIUS_SERVER = config('RADIUS_SERVER', default='127.0.0.1')
 RADIUS_SECRET = config('RADIUS_SECRET', default='testing123')
@@ -425,6 +513,10 @@ LOGGING = {
         # WARNING+ leaked out via Python's last-resort stderr handler and
         # nothing reached the log file.
         'notifications': {
+            'handlers': ['console', 'file'],
+            'level': 'INFO',
+        },
+        'tr069': {
             'handlers': ['console', 'file'],
             'level': 'INFO',
         },

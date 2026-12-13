@@ -384,3 +384,113 @@ class MigrationCheckView(APIView):
     def get(self, request):
         from apps.backups.preflight import run_checks
         return Response(run_checks(skip_routers=request.query_params.get('skip_routers') in ('1', 'true')))
+
+
+# ------------------------------------------------------------------ restore
+
+class RestoreGuideView(APIView):
+    """GET: the restore guide for this system, as a Markdown file."""
+    permission_classes = [IsSuperadmin]
+
+    def get(self, request):
+        from django.http import HttpResponse
+        from apps.backups.restore import restore_guide
+        if request.query_params.get('format') == 'json':
+            return Response({'markdown': restore_guide()})
+        resp = HttpResponse(restore_guide(), content_type='text/markdown; charset=utf-8')
+        resp['Content-Disposition'] = 'attachment; filename="HOW-TO-RESTORE.md"'
+        return resp
+
+
+def _confirmed(request):
+    return (request.data.get('confirm') or '').strip().upper() == 'RESTORE'
+
+
+NOT_CONFIRMED = {'error': 'Type RESTORE to confirm: this replaces everything in the current database.'}
+
+
+class RestoreUploadView(APIView):
+    """
+    POST multipart {file, passphrase?, confirm: "RESTORE"}: upload a backup
+    archive and restore it in the background. Returns the job token to poll
+    at /api/backups/restore/<token>/.
+    """
+    permission_classes = [IsSuperadmin]
+
+    def post(self, request):
+        from apps.backups.restore import new_job, restore_in_progress, start_restore
+        upload = request.FILES.get('file')
+        if not upload:
+            return Response({'error': 'Choose a backup file (.tar.gz or .tar.gz.enc).'}, status=400)
+        if not _confirmed(request):
+            return Response(NOT_CONFIRMED, status=400)
+        if restore_in_progress():
+            return Response({'error': 'A restore is already running.'}, status=409)
+        head = upload.read(8)
+        upload.seek(0)
+        if not (head.startswith(b'\x1f\x8b') or head.startswith(b'ISPBK1')):
+            return Response({'error': "That isn't a backup from this system (expected a .tar.gz or .tar.gz.enc file)."},
+                            status=400)
+        token, folder = new_job()
+        name = ''.join(c for c in upload.name if c.isalnum() or c in '._-')[:120] or 'backup.tar.gz'
+        dest = folder / name
+        with open(dest, 'wb') as f:
+            for chunk in upload.chunks(1024 * 1024):
+                f.write(chunk)
+        error = start_restore(dest, token, folder, request.data.get('passphrase') or '', request.user, delete_source=True)
+        if error:
+            return Response({'error': error}, status=409)
+        return Response({'token': token}, status=202)
+
+
+class BackupRestoreView(APIView):
+    """POST {passphrase?, confirm}: restore an archive that's already on this server."""
+    permission_classes = [IsSuperadmin]
+
+    def post(self, request, pk):
+        from apps.backups.restore import new_job, restore_in_progress, start_restore
+        from apps.backups.runner import path_of
+        backup = Backup.objects.filter(pk=pk, status__in=['ok', 'partial']).first()
+        p = path_of(backup) if backup else None
+        if not p or backup.local_deleted or not p.exists():
+            return Response({'error': 'This archive is no longer on the server'}, status=404)
+        if not _confirmed(request):
+            return Response(NOT_CONFIRMED, status=400)
+        if restore_in_progress():
+            return Response({'error': 'A restore is already running.'}, status=409)
+        token, folder = new_job()
+        error = start_restore(p, token, folder, request.data.get('passphrase') or '', request.user)
+        if error:
+            return Response({'error': error}, status=409)
+        return Response({'token': token}, status=202)
+
+
+class RestoreStatusView(APIView):
+    """
+    GET: progress of a restore. Open to anyone holding the token (a random
+    32-character secret handed only to the superadmin who started it):
+    halfway through, the database -- and with it the staff account the
+    browser is signed in as -- is replaced, so a login check would cut the
+    page off from its own progress.
+    DELETE (superadmins): remove the extracted router configs/secrets.
+    """
+    permission_classes = []
+    authentication_classes = []
+
+    def get(self, request, token):
+        from apps.backups.restore import read_status
+        data = read_status(token)
+        if not data:
+            return Response({'error': 'Restore not found'}, status=404)
+        data.pop('source', None)
+        return Response(data)
+
+
+class RestoreExtractedView(APIView):
+    permission_classes = [IsSuperadmin]
+
+    def delete(self, request, token):
+        from apps.backups.restore import remove_extracted
+        if not remove_extracted(token):
+            return Response({'error': 'Nothing to remove (or the restore is still running)'}, status=400)
+        return Response(status=204)

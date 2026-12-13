@@ -92,6 +92,20 @@ class NotificationSettings(models.Model):
     reminder_channels = models.CharField(max_length=30, default='whatsapp', blank=True)
     reminder_sms_fallback = models.BooleanField(default=True)
 
+    # --- Welcome message (new customer accounts) ---
+    # Sent once when a customer is created (registration, staff-created
+    # account, voucher redemption). Its own channel list rather than reusing
+    # the confirmation channels: a welcome carries login details, so an
+    # admin may want it on SMS (always reaches a new number) even when
+    # confirmations go by WhatsApp. Default 'sms,telegram' keeps what it did
+    # before this was configurable (SMS, plus Telegram when a chat is linked).
+    welcome_enabled = models.BooleanField(default=True)
+    welcome_channels = models.CharField(max_length=40, default='sms,telegram', blank=True)
+    welcome_sms_fallback = models.BooleanField(default=True)
+
+    def welcome_channel_list(self):
+        return [c for c in self._split(self.welcome_channels) if c in ('sms', 'whatsapp', 'telegram', 'email')] or ['sms']
+
     def reminder_offsets(self):
         """Days-before-expiry that get a reminder, e.g. [3, 0] or [7, 5, 3, 1, 0]."""
         every = max(1, self.reminder_every_days or 1)
@@ -238,6 +252,7 @@ class NotificationLog(models.Model):
         ('expired_followup', 'Expired Today (follow-up list)'),
         ('payment_confirmation', 'Payment Confirmation'),
         ('balance_credit', 'Balance Credit (payment applied to balance, no plan)'),
+        ('auto_renewed', 'Plan renewed from balance at expiry'),
         ('welcome', 'Welcome Message'),
         ('payment_failed', 'Payment Failed'),
         ('suspension', 'Post-Expiry Suspension'),

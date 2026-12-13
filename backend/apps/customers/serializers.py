@@ -1,35 +1,5 @@
 from rest_framework import serializers
-from django.contrib.auth.password_validation import validate_password
 from apps.customers.models import Customer
-
-
-class CustomerRegistrationSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True, required=True, validators=[validate_password])
-    password2 = serializers.CharField(write_only=True, required=True)
-    
-    class Meta:
-        model = Customer
-        fields = ['username', 'email', 'password', 'password2', 'phone_number', 
-                  'first_name', 'last_name']
-    
-    def validate(self, attrs):
-        if attrs['password'] != attrs['password2']:
-            raise serializers.ValidationError({"password": "Password fields didn't match."})
-        return attrs
-    
-    def create(self, validated_data):
-        validated_data.pop('password2')
-        password = validated_data.pop('password')
-        validated_data['service_type'] = 'pppoe'
-        
-        customer = Customer.objects.create(**validated_data)
-        customer.set_password(password)
-        
-        customer.pppoe_username = customer.username
-        customer.pppoe_password = password
-        
-        customer.save()
-        return customer
 
 
 class CustomerSerializer(serializers.ModelSerializer):
@@ -60,7 +30,7 @@ class CustomerSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Customer
-        fields = ['id', 'username', 'email', 'phone_number', 'first_name', 'last_name',
+        fields = ['id', 'username', 'email', 'phone_number', 'secondary_phone_number', 'first_name', 'last_name',
                   'full_name', 'service_type', 'status', 'account_balance', 'is_verified',
                   'pppoe_username', 'pppoe_password', 'hotspot_username', 'hotspot_password',
                   'hotspot_mac_address', 'static_ip_address',
@@ -68,6 +38,26 @@ class CustomerSerializer(serializers.ModelSerializer):
                   'role', 'calculated_expiry', 'current_plan_name', 'current_plan_status',
                   'current_plan_id', 'current_plan_price', 'router_name', 'last_ip']
         read_only_fields = ['id', 'status', 'account_balance', 'is_verified', 'created_at', 'is_staff', 'is_superuser']
+
+    def validate_secondary_phone_number(self, value):
+        """Blank, or a valid Kenyan mobile stored as 07XXXXXXXX -- the
+        second number C2B payments are matched on."""
+        from apps.payments.services.phone_hash import local_phone, normalize_phone
+        value = (value or '').strip()
+        if not value:
+            return ''
+        full = normalize_phone(value)
+        if not (full.isdigit() and len(full) == 12):
+            raise serializers.ValidationError('Enter a valid phone number, e.g. 0712345678.')
+        return local_phone(value)
+
+    def validate(self, attrs):
+        from apps.payments.services.phone_hash import normalize_phone
+        primary = attrs.get('phone_number', getattr(self.instance, 'phone_number', ''))
+        secondary = attrs.get('secondary_phone_number', getattr(self.instance, 'secondary_phone_number', ''))
+        if secondary and primary and normalize_phone(primary) == normalize_phone(secondary):
+            raise serializers.ValidationError({'secondary_phone_number': 'This is already the primary number.'})
+        return attrs
 
     def _may_see_passwords(self, obj):
         request = self.context.get('request')

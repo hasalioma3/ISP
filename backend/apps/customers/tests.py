@@ -43,26 +43,107 @@ class MacOwnershipTests(TestCase):
 		self.assertEqual(holder.hotspot_mac_address, self.MAC)
 
 
-class PppoeOnlyRegistrationTests(TestCase):
-	def test_registration_ignores_submitted_hotspot_service_type(self):
-		client = APIClient()
-		response = client.post('/api/customers/register/', {
-			'username': 'register-pppoe-only',
-			'email': 'pppoe@example.test',
-			'password': 'StrongPassphrase#2026',
-			'password2': 'StrongPassphrase#2026',
-			'phone_number': '0712345678',
-			'first_name': 'Test',
-			'last_name': 'Customer',
-			'service_type': 'hotspot',
-		}, format='json')
+class StaffOnlyRegistrationTests(TestCase):
+	"""Self-registration is gone; staff register customers through
+	manual-subscribe, with a phone number, and the login details are sent."""
 
-		self.assertEqual(response.status_code, 201)
-		customer = Customer.objects.get(username='register-pppoe-only')
-		self.assertEqual(customer.service_type, 'pppoe')
-		self.assertEqual(customer.pppoe_username, customer.username)
-		self.assertEqual(customer.pppoe_password, 'StrongPassphrase#2026')
-		self.assertIsNone(customer.hotspot_username)
+	def setUp(self):
+		with patch('apps.billing.signals.sync_plan_to_routers.delay'):
+			self.plan = BillingPlan.objects.create(name='Home 10', price=2500, duration_days=30,
+												   service_type='pppoe', download_speed=10240, upload_speed=10240)
+		self.client = APIClient()
+
+	def staff(self, role):
+		return Customer.objects.create(username=f'staff-{role}', is_staff=True, role=role)
+
+	def register(self, user=None, **data):
+		if user:
+			self.client.force_authenticate(user)
+		body = {'username': 'wanjiru', 'phone_number': '712 345 678', 'email': 'w@example.com',
+				'service_type': 'pppoe', **data}
+		with patch('apps.customers.signals.network_automation.activate_customer'), \
+			 patch('apps.notifications.tasks.send_login_details.delay') as send, \
+			 self.captureOnCommitCallbacks(execute=True):
+			res = self.client.post('/api/billing/manual-subscribe/', body, format='json')
+		return res, send
+
+	def test_public_self_registration_is_gone(self):
+		res = self.client.post('/api/customers/register/', {'username': 'x', 'password': 'StrongPassphrase#2026'},
+							   format='json')
+		self.assertEqual(res.status_code, 404)
+		res, _ = self.register()
+		self.assertEqual(res.status_code, 401)
+		self.assertFalse(Customer.objects.filter(username='wanjiru').exists())
+
+	def test_technician_registers_without_a_plan_and_details_are_sent(self):
+		from apps.billing.models import Transaction
+		res, send = self.register(self.staff('technician'))
+		self.assertEqual(res.status_code, 200, res.data)
+		customer = Customer.objects.get(username='wanjiru')
+		self.assertEqual(customer.phone_number, '0712345678')
+		self.assertEqual(customer.pppoe_username, 'wanjiru')
+		self.assertTrue(customer.check_password(res.data['credentials']['portal_password']))
+		send.assert_called_once_with(customer.pk, res.data['credentials']['portal_password'])
+		self.assertEqual(res.data['login_details_sent_to'], ['0712345678', 'w@example.com'])
+		# No plan and no money recorded: the customer buys their own plan.
+		self.assertFalse(Subscription.objects.exists())
+		self.assertFalse(Transaction.objects.exists())
+
+	def test_sales_registers_without_a_plan(self):
+		res, send = self.register(self.staff('sales'))
+		self.assertEqual(res.status_code, 200, res.data)
+		self.assertTrue(send.called)
+		self.assertFalse(Subscription.objects.exists())
+
+	def test_technician_cannot_activate_a_plan(self):
+		res, send = self.register(self.staff('technician'), plan_id=self.plan.pk)
+		self.assertEqual(res.status_code, 403)
+		self.assertFalse(Customer.objects.filter(username='wanjiru').exists())
+		self.assertFalse(send.called)
+
+	def test_sales_cannot_activate_a_plan_for_a_new_customer(self):
+		res, send = self.register(self.staff('sales'), plan_id=self.plan.pk)
+		self.assertEqual(res.status_code, 403)
+		self.assertFalse(Customer.objects.filter(username='wanjiru').exists())
+		self.assertFalse(send.called)
+
+	def test_sales_can_still_renew_an_existing_customer(self):
+		Customer.objects.create(username='wanjiru', phone_number='0712345678', service_type='pppoe')
+		res, _ = self.register(self.staff('sales'), plan_id=self.plan.pk)
+		self.assertEqual(res.status_code, 200, res.data)
+		self.assertTrue(Subscription.objects.filter(customer__username='wanjiru').exists())
+
+	def test_admin_can_still_register_and_activate_with_cash(self):
+		res, send = self.register(self.staff('admin'), plan_id=self.plan.pk)
+		self.assertEqual(res.status_code, 200, res.data)
+		self.assertTrue(Subscription.objects.filter(customer__username='wanjiru').exists())
+		self.assertTrue(send.called)
+
+	def test_existing_username_without_a_plan_is_rejected(self):
+		Customer.objects.create(username='wanjiru', phone_number='0712345678')
+		res, _ = self.register(self.staff('sales'))
+		self.assertEqual(res.status_code, 400)
+		self.assertIn('already registered', res.data['error'])
+
+	def test_phone_number_is_required_and_checked(self):
+		user = self.staff('sales')
+		res, _ = self.register(user, phone_number='')
+		self.assertEqual(res.status_code, 400)
+		res, _ = self.register(user, phone_number='12345')
+		self.assertEqual(res.status_code, 400)
+		self.assertFalse(Customer.objects.filter(username='wanjiru').exists())
+
+	def test_details_not_sent_when_unticked(self):
+		res, send = self.register(self.staff('admin'), send_login_details=False)
+		self.assertEqual(res.status_code, 200)
+		self.assertFalse(send.called)
+		self.assertEqual(res.data['login_details_sent_to'], [])
+
+	def test_technician_cannot_renew_an_existing_customer(self):
+		Customer.objects.create(username='wanjiru', phone_number='0712345678')
+		res, _ = self.register(self.staff('technician'), plan_id=self.plan.pk)
+		self.assertEqual(res.status_code, 403)
+		self.assertFalse(Subscription.objects.exists())
 
 
 class PppoeCredentialsEndpointTests(TestCase):

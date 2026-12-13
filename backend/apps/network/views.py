@@ -1,3 +1,4 @@
+import logging
 import re
 
 from rest_framework.views import APIView
@@ -14,6 +15,8 @@ from apps.network.serializers.router import RouterSerializer
 from apps.network.services.mikrotik_service import MikroTikService
 from apps.customers.permissions import RoleAllowed
 
+logger = logging.getLogger(__name__)
+
 class RouterViewSet(viewsets.ModelViewSet):
     """
     Manage routers. Technicians can view routers and run the two sync
@@ -28,6 +31,37 @@ class RouterViewSet(viewsets.ModelViewSet):
         if self.action in ['list', 'retrieve', 'sync_profiles', 'sync_users', 'sync_users_status', 'health']:
             return [RoleAllowed('admin', 'technician')()]
         return [RoleAllowed('admin')()]
+
+    def destroy(self, request, *args, **kwargs):
+        """
+        Delete a router, with its PPPoE secrets, hotspot users, sessions and
+        hotspot locations (all CASCADE).
+
+        The router row is locked FOR UPDATE before anything is collected.
+        Without the lock, deleting a busy router failed with a 500
+        ("pppoe_secrets ... is still referenced"): Django collects the
+        router's secrets, deletes them, then the router, and the FK check
+        only runs at commit (Django's constraints are DEFERRABLE INITIALLY
+        DEFERRED). A worker task that saved a secret onto this router in
+        between (an activation, a user sync) committed a row the delete never
+        saw, and the commit failed. With the lock held, such a write's own
+        FK check waits for this delete and then fails cleanly in the worker,
+        while anything committed before the lock is visible to the collector
+        and deleted with the router.
+        """
+        from django.db import IntegrityError, transaction
+        from rest_framework import status
+
+        try:
+            with transaction.atomic():
+                router = Router.objects.select_for_update().get(pk=self.get_object().pk)
+                router.delete()
+        except IntegrityError as e:
+            logger.warning(f"Deleting router {kwargs.get('pk')} failed: {e}")
+            return Response({'error': 'Something saved a customer onto this router while it was being deleted. '
+                                      'Nothing was removed. Try again in a moment.'},
+                            status=status.HTTP_409_CONFLICT)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=False, methods=['get'])
     def health(self, request):
@@ -141,6 +175,41 @@ class RouterViewSet(viewsets.ModelViewSet):
             return Response({'error': result.get('error')}, status=400)
         return Response({'success': ['Restart command sent -- the router will be offline for a minute or two'], 'failed': []})
 
+    @action(detail=True, methods=['post'])
+    def factory_reset(self, request, pk=None):
+        """
+        Factory-reset the router but keep the portal's way in: users and
+        the reset guide's portal-access rules survive, internet becomes
+        automatic (DHCP), a management_bridge is built on
+        `management_subnet`, and the hotspot files go (see
+        NetworkAutomation.factory_reset_router).
+        Superadmin only, and the router's name must be typed back as
+        `confirm` -- it wipes everything Provision and the syncs set up.
+        """
+        router = self.get_object()
+        if not request.user.is_superuser:
+            return Response({'error': 'Only the superadmin can factory-reset a router.'}, status=403)
+        if (request.data.get('confirm') or '').strip() != router.name:
+            return Response({'error': f'Type the router name ({router.name}) to confirm.'}, status=400)
+        result = network_automation.factory_reset_router(router, request.data.get('management_subnet'))
+        if result.get('error'):
+            return Response({'error': result['error']}, status=400)
+        return Response({
+            'success': [
+                'Reset started: the router restarts on an empty configuration (1-2 minutes)',
+                'Kept: users and the portal access rules'
+                + (f"; WireGuard {result['wireguard_kept']} with its addresses, routes and firewall rules"
+                   if result.get('wireguard_kept') else '')
+                + '; internet set to automatic (DHCP)',
+                f"Management network: {result['management']} (management_bridge, all ports but the WAN)",
+                f"Hotspot files removed: {result['hotspot_files_removed']}",
+                f"Backup saved first: {result['backup']}",
+                'Next: Test Connection, then Provision, Sync Profiles and Sync Users',
+            ],
+            'failed': [f"The WAN was static ({result['was_static_wan']}); it now uses DHCP, so reserve its "
+                       f"address on the uplink or update this router's IP here"] if result['was_static_wan'] else [],
+        })
+
     @action(detail=True, methods=['get', 'post'])
     def maintenance_schedule(self, request, pk=None):
         """
@@ -241,6 +310,39 @@ class RouterViewSet(viewsets.ModelViewSet):
         if result.get('error'):
             return Response({'error': result['error']}, status=400)
         return Response({'success': [f"Radio management VLAN removed ({result['removed_count']} item(s))"], 'failed': []})
+
+    @action(detail=True, methods=['post'])
+    def enable_renewal_portal(self, request, pk=None):
+        """
+        Expired PPPoE customers stay connected to a walled-off session that
+        only opens the renewal page, instead of being disabled (see
+        NetworkAutomation.enable_expired_portal). Admin-only: it adds a PPP
+        profile, NAT/firewall rules and turns on the router's web proxy.
+        """
+        router = self.get_object()
+        snap = network_automation.snapshot_router(router)
+        if not snap.get('success'):
+            return Response({'error': f"Could not connect to router: {snap.get('error')}"}, status=400)
+        result = network_automation.enable_expired_portal(router)
+        if result.get('error'):
+            return Response({'error': result['error']}, status=400)
+        return Response({
+            'success': ['Renewal portal enabled'] + [f"Done: {line}" for line in result['report']],
+            'failed': result['failed'],
+        })
+
+    @action(detail=True, methods=['post'])
+    def disable_renewal_portal(self, request, pk=None):
+        """Back to disabling expired PPPoE secrets; removes what enable added."""
+        router = self.get_object()
+        result = network_automation.disable_expired_portal(router)
+        if result.get('error'):
+            return Response({'error': result['error'], 'failed': result.get('failed', [])}, status=400)
+        return Response({
+            'success': [f"Renewal portal disabled ({result['removed_count']} item(s) removed)"]
+                       + [f"Note: {n}" for n in result['notes']],
+            'failed': result['failed'],
+        })
 
     @action(detail=False, methods=['post'])
     def test_connection(self, request):
@@ -344,7 +446,7 @@ class OnlineUsersView(APIView):
         # Two grouped queries for the whole page rather than two per row.
         all_time = totals(UsageRecord.objects.filter(customer_id__in=customer_ids), 'customer_id')
         period = totals(
-            UsageRecord.objects.filter(subscription_id__in=[sub.id for sub in active_subs.values()]),
+            UsageRecord.objects.filter(subscription_id__in=[sub.id for sub in active_subs.values()]).current_period(),
             'subscription_id',
         )
 

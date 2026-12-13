@@ -6,14 +6,16 @@ import {
     PieChart, Pie, Cell,
 } from 'recharts';
 import {
-    Wallet, TrendingUp, TrendingDown, Calendar, Plus, Pencil, Trash2, X,
-    Search, Loader2, ChevronLeft, ChevronRight, ArrowDownCircle, ArrowUpCircle, Paperclip,
+    Wallet, TrendingUp, TrendingDown, Plus, Pencil, Trash2, X,
+    Search, Loader2, ChevronLeft, ChevronRight, ArrowDownCircle, ArrowUpCircle, Paperclip, UserRound, Undo2,
 } from 'lucide-react';
-import { format, subDays } from 'date-fns';
+import { format } from 'date-fns';
+import PeriodPicker, { thisMonth, type Period } from '../../components/PeriodPicker';
 import toast from 'react-hot-toast';
 import AttachmentInput from '../../components/AttachmentInput';
 import { getErrorMessage } from '../../utils/getErrorMessage';
 import ExportMenu from '../../components/ExportMenu';
+import ChargeExpenseDialog from '../../components/ChargeExpenseDialog';
 
 const EXPENSE_CATEGORIES = [
     { value: 'salaries', label: 'Salaries & Wages' },
@@ -104,8 +106,9 @@ export default function Accounting() {
 }
 
 function DashboardTab() {
-    const [startDate, setStartDate] = useState(format(subDays(new Date(), 30), 'yyyy-MM-dd'));
-    const [endDate, setEndDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+    // The current calendar month by default; any period can be picked.
+    const [period, setPeriod] = useState<Period>(thisMonth);
+    const { start: startDate, end: endDate } = period;
 
     const { data, isLoading, isError, error } = useQuery({
         queryKey: ['accounting-dashboard', startDate, endDate],
@@ -118,12 +121,7 @@ function DashboardTab() {
         <div>
             <div className="flex flex-wrap items-center justify-end gap-2 mb-6">
                 <ExportMenu path="/accounting/dashboard/" params={{ start_date: startDate, end_date: endDate }} filename={`profit_${startDate}_${endDate}`} />
-                <div className="flex items-center gap-2 bg-secondary px-3 py-2 rounded-lg border flex-wrap">
-                    <Calendar className="h-4 w-4 text-muted-foreground" />
-                    <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="text-sm border-none focus:ring-0 p-0 text-muted-foreground bg-transparent" />
-                    <span className="text-muted-foreground">-</span>
-                    <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="text-sm border-none focus:ring-0 p-0 text-muted-foreground bg-transparent" />
-                </div>
+                <PeriodPicker value={period} onChange={setPeriod} />
             </div>
 
             {isLoading ? (
@@ -232,6 +230,7 @@ function LedgerTab({ kind, categories, accentClass, listFn, createFn, updateFn, 
     const [form, setForm] = useState({ category: categories[0].value, description: '', amount: '', date: format(new Date(), 'yyyy-MM-dd'), notes: '' });
     const [attachmentFile, setAttachmentFile] = useState<File | null>(null);
     const [existingAttachmentUrl, setExistingAttachmentUrl] = useState<string | null>(null);
+    const [charging, setCharging] = useState<any>(null);
 
     const { data, isLoading, isError, error } = useQuery({
         queryKey: [...queryKey, search, categoryFilter, page],
@@ -263,7 +262,13 @@ function LedgerTab({ kind, categories, accentClass, listFn, createFn, updateFn, 
             toast.success('Deleted');
             invalidate();
         },
-        onError: () => toast.error('Failed to delete'),
+        onError: (err: any) => toast.error(err?.response?.data?.error || 'Failed to delete'),
+    });
+
+    const unchargeMutation = useMutation({
+        mutationFn: (id: number) => accountingAPI.unchargeExpense(id),
+        onSuccess: () => { toast.success('Charge removed; the amount is back in their balance'); invalidate(); },
+        onError: (err: any) => toast.error(err?.response?.data?.error || 'Could not remove the charge'),
     });
 
     const openAdd = () => {
@@ -339,7 +344,14 @@ function LedgerTab({ kind, categories, accentClass, listFn, createFn, updateFn, 
                                     <td className="px-4 py-3 text-sm whitespace-nowrap">
                                         <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-foreground/80">{item.category_display || categoryLabel(item.category)}</span>
                                     </td>
-                                    <td className="px-4 py-3 text-sm text-foreground">{item.description}</td>
+                                    <td className="px-4 py-3 text-sm text-foreground">
+                                        {item.description}
+                                        {item.charged_customer_username && (
+                                            <div className="mt-0.5 flex items-center gap-1 text-xs text-ok">
+                                                <UserRound className="h-3 w-3" /> Charged to {item.charged_customer_name} · KES {Number(item.charged_amount).toLocaleString()}
+                                            </div>
+                                        )}
+                                    </td>
                                     <td className="px-4 py-3 text-sm font-medium whitespace-nowrap">KES {Number(item.amount).toLocaleString()}</td>
                                     <td className="px-4 py-3 text-sm text-muted-foreground whitespace-nowrap">{item.recorded_by_username || '-'}</td>
                                     <td className="px-4 py-3 whitespace-nowrap">
@@ -349,6 +361,19 @@ function LedgerTab({ kind, categories, accentClass, listFn, createFn, updateFn, 
                                                     <Paperclip className="h-3 w-3" />
                                                 </a>
                                             )}
+                                            {kind === 'expense' && (item.charged_customer_username ? (
+                                                <button
+                                                    onClick={() => { if (confirm(`Remove the charge from ${item.charged_customer_name}? KES ${Number(item.charged_amount).toLocaleString()} goes back into their balance.`)) unchargeMutation.mutate(item.id); }}
+                                                    disabled={unchargeMutation.isPending}
+                                                    className="flex items-center px-2 py-1 border rounded text-xs hover:bg-secondary" title="Remove the customer charge">
+                                                    <Undo2 className="h-3 w-3 mr-1" /> Uncharge
+                                                </button>
+                                            ) : (
+                                                <button onClick={() => setCharging(item)} className="flex items-center px-2 py-1 border rounded text-xs hover:bg-secondary"
+                                                    title="Take this from a customer's balance (e.g. a router sold with their plan)">
+                                                    <UserRound className="h-3 w-3 mr-1" /> Charge customer
+                                                </button>
+                                            ))}
                                             <button onClick={() => openEdit(item)} className="flex items-center px-2 py-1 bg-amber-500 text-white rounded text-xs hover:bg-amber-600">
                                                 <Pencil className="h-3 w-3 mr-1" /> Edit
                                             </button>
@@ -378,6 +403,11 @@ function LedgerTab({ kind, categories, accentClass, listFn, createFn, updateFn, 
                     </button>
                 </div>
             </div>
+
+            {charging && (
+                <ChargeExpenseDialog expense={charging} onClose={() => setCharging(null)}
+                    onDone={() => { setCharging(null); invalidate(); }} />
+            )}
 
             {modalOpen && (
                 <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">

@@ -43,7 +43,20 @@ export default function Payment() {
     const accountBalance = Number(profile?.account_balance ?? 0);
 
     const selectedPlan = plans?.find((p: any) => p.id === parseInt(selectedPlanId));
-    const canPayFromBalance = isAuthenticated && !!selectedPlan && accountBalance >= Number(selectedPlan.price);
+
+    // A switch from another active plan is charged only the top-up (new
+    // price minus what's left on the current plan) -- the server works it
+    // out, so the screen shows exactly what the STK prompt will ask for.
+    const { data: quote } = useQuery({
+        queryKey: ['purchase-quote', selectedPlan?.id],
+        queryFn: async () => (await billingAPI.purchaseQuote(selectedPlan.id)).data,
+        enabled: isAuthenticated && !!selectedPlan,
+    });
+    const credit = Number(quote?.credit ?? 0);
+    const amountDue = quote ? Number(quote.amount_due) : Number(selectedPlan?.price ?? 0);
+    const fromBalance = Math.max(0, Number(selectedPlan?.price ?? 0) - credit);
+    const canPayFromBalance = isAuthenticated && !!selectedPlan && (quote ? !!quote.balance_covers : accountBalance >= Number(selectedPlan.price));
+    const noPaymentNeeded = !!quote?.is_switch && amountDue <= 0;
 
     const handlePayFromBalance = async () => {
         if (!selectedPlanId) {
@@ -174,7 +187,36 @@ export default function Payment() {
                                     <p className="text-sm text-muted-foreground mb-2">
                                         Speed: {selectedPlan.download_speed}/{selectedPlan.upload_speed} Mbps
                                     </p>
-                                    <p className="text-2xl font-bold text-primary">KES {selectedPlan.price}</p>
+                                    {quote?.keeps_end_date ? (
+                                        <div className="space-y-1 text-sm">
+                                            <div className="flex justify-between border-b border-primary/20 pb-1">
+                                                <span className="font-semibold text-foreground">Upgrade cost</span>
+                                                <span className="text-2xl font-bold text-primary tabular-nums">KES {amountDue.toLocaleString()}</span>
+                                            </div>
+                                            <p className="text-xs text-muted-foreground">
+                                                You pay only the difference for the days left on {quote.current_plan?.name}.
+                                                {' '}{selectedPlan.name} starts now and runs to your current end date
+                                                {quote.current_expiry ? ` (${new Date(quote.current_expiry).toLocaleString('en-GB', { timeZone: 'Africa/Nairobi', dateStyle: 'medium', timeStyle: 'short' })})` : ''};
+                                                {' '}after that it renews at KES {Number(quote.price).toLocaleString()}.
+                                            </p>
+                                        </div>
+                                    ) : quote?.is_switch ? (
+                                        <div className="space-y-1 text-sm">
+                                            <div className="flex justify-between"><span className="text-muted-foreground">Plan price</span><span className="tabular-nums">KES {Number(quote.price).toLocaleString()}</span></div>
+                                            <div className="flex justify-between"><span className="text-muted-foreground">Unused on {quote.current_plan?.name}</span><span className="tabular-nums">− KES {credit.toLocaleString()}</span></div>
+                                            <div className="flex justify-between border-t border-primary/20 pt-1">
+                                                <span className="font-semibold text-foreground">{noPaymentNeeded ? 'Nothing to pay' : 'You pay'}</span>
+                                                <span className="text-2xl font-bold text-primary tabular-nums">KES {amountDue.toLocaleString()}</span>
+                                            </div>
+                                            <p className="text-xs text-muted-foreground">
+                                                {noPaymentNeeded
+                                                    ? `Your remaining ${quote.current_plan?.name} time covers this plan; the KES ${(credit - Number(quote.price)).toLocaleString(undefined, { maximumFractionDigits: 2 })} left over goes to your balance.`
+                                                    : `You only pay the difference. ${selectedPlan.name} starts now for its full ${formatPlanDuration(selectedPlan)}.`}
+                                            </p>
+                                        </div>
+                                    ) : (
+                                        <p className="text-2xl font-bold text-primary">KES {selectedPlan.price}</p>
+                                    )}
                                 </div>
                             )}
 
@@ -202,25 +244,26 @@ export default function Payment() {
                                                 ) : (
                                                     <>
                                                         <Wallet className="w-4 h-4" />
-                                                        Pay KES {selectedPlan.price} from Balance
+                                                        {noPaymentNeeded ? 'Switch now' : `Pay KES ${fromBalance.toLocaleString(undefined, { maximumFractionDigits: 2 })} from Balance`}
                                                     </>
                                                 )}
                                             </button>
                                         ) : (
                                             <p className="text-xs text-primary mt-1">
-                                                Not enough balance for this plan -- top up or pay via M-Pesa below.
+                                                Not enough balance for this plan -- pay via M-Pesa below.
                                             </p>
                                         )
                                     )}
                                 </div>
                             )}
 
-                            {isAuthenticated && selectedPlan && (
+                            {isAuthenticated && selectedPlan && !noPaymentNeeded && (
                                 <div className="flex items-center gap-3 text-xs text-muted-foreground font-medium">
                                     <div className="flex-1 h-px bg-gray-200" /> OR PAY VIA M-PESA <div className="flex-1 h-px bg-gray-200" />
                                 </div>
                             )}
 
+                            {!noPaymentNeeded && (<>
                             <div>
                                 <label className="block text-sm font-medium text-foreground/80 mb-2">
                                     M-Pesa Phone Number
@@ -256,10 +299,11 @@ export default function Payment() {
                                 ) : (
                                     <>
                                         <CreditCard className="w-5 h-5" />
-                                        Pay with M-Pesa
+                                        {amountDue > 0 ? `Pay KES ${amountDue.toLocaleString()} with M-Pesa` : 'Pay with M-Pesa'}
                                     </>
                                 )}
                             </button>
+                            </>)}
                         </form>
                     </div>
                 )}

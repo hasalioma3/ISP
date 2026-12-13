@@ -9,39 +9,7 @@ from django.db import transaction
 from django.utils import timezone
 from django.db.models import F
 from apps.customers.models import Customer
-from apps.customers.serializers import CustomerRegistrationSerializer, CustomerSerializer
-from apps.notifications.tasks import send_welcome_notification
-
-
-@api_view(['POST'])
-@permission_classes([AllowAny])
-def register(request):
-    """
-    Register a new customer
-    """
-    serializer = CustomerRegistrationSerializer(data=request.data)
-    if serializer.is_valid():
-        customer = serializer.save()
-        transaction.on_commit(
-            lambda: send_welcome_notification.delay(customer.id, request.data.get('password'))
-        )
-
-        # Generate JWT tokens
-        refresh = RefreshToken.for_user(customer)
-
-        # Same reasoning as login(): request.user isn't the new customer yet.
-        from types import SimpleNamespace
-        serializer_context = {'request': SimpleNamespace(user=customer)}
-
-        return Response({
-            'customer': CustomerSerializer(customer, context=serializer_context).data,
-            'tokens': {
-                'refresh': str(refresh),
-                'access': str(refresh.access_token),
-            }
-        }, status=status.HTTP_201_CREATED)
-    
-    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+from apps.customers.serializers import CustomerSerializer
 
 
 @api_view(['POST'])
@@ -216,7 +184,7 @@ class SubscriberViewSet(
     permission_classes = [IsAdminUser]
     pagination_class = SubscriberPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ['username', 'phone_number', 'first_name', 'last_name', 'pppoe_username']
+    search_fields = ['username', 'phone_number', 'secondary_phone_number', 'first_name', 'last_name', 'pppoe_username']
     ordering_fields = ['account_balance', 'calculated_expiry', 'created_at', 'username', 'latest_subscription_at']
     # Default: most recently subscribed first, not most recently registered --
     # a customer who signed up long ago but just renewed should surface
@@ -443,9 +411,9 @@ class SubscriberViewSet(
             if not customer.phone_number:
                 failed.append(f'{name}: no phone number on file')
                 continue
-            _, result = start_stk_push(customer, plan, customer.phone_number)
+            pr, result = start_stk_push(customer, plan, customer.phone_number)
             if result.get('success'):
-                sent.append(f'{name}: KES {plan.price} prompt sent')
+                sent.append(f'{name}: KES {pr.amount} prompt sent')
             else:
                 failed.append(f"{name}: {result.get('error') or 'M-Pesa rejected the request'}")
         return Response({'success': sent, 'failed': failed})
@@ -631,8 +599,12 @@ class SubscriberViewSet(
             customer.service_type = 'static'
             customer.save(update_fields=['static_ip_address', 'service_type'])
 
+        # Cash in hand: the plan is recorded even if a router is unreachable,
+        # and switched on there as soon as it answers (apps.billing.activation).
+        from apps.billing.activation import deferrable_activation, deferred_note
         try:
-            subscription, credited = apply_subscription(customer, plan)
+            with deferrable_activation() as deferred:
+                subscription, credited = apply_subscription(customer, plan)
         except Exception as e:
             return Response(
                 {'error': f'Plan assigned locally failed to activate on the router: {e}'},
@@ -668,7 +640,8 @@ class SubscriberViewSet(
 
         message = f'{plan.name} assigned to {customer.username}'
         if credited:
-            message += f' (KES {credited} credited to their balance from the previous plan)'
+            message += f' (KES {credited} left over from the switch, added to their balance)'
+        message += deferred_note(deferred)
 
         return Response({
             'success': True,
@@ -807,6 +780,11 @@ class SubscriberViewSet(
         old_expiry = subscription.expiry_date
         subscription.expiry_date = parsed
         subscription.status = 'active'
+        if parsed > old_expiry:
+            # Extending is like a renewal: a fresh FUP/data allowance and full
+            # speed (moving the expiry earlier keeps the current count).
+            from apps.billing.services import start_fresh_usage_period
+            start_fresh_usage_period(subscription)
         try:
             subscription.save()
         except Exception as e:
@@ -833,6 +811,132 @@ class SubscriberViewSet(
             'reactivated': was != 'active',
             'message': f"{subscription.plan.name} now runs until {new_local}"
                        + (' and has been reactivated.' if was != 'active' else '.'),
+        })
+
+    @action(detail=False, methods=['post'])
+    def compensate(self, request):
+        """
+        POST {days, customer_ids: [...] | all: true, notify?, reason?} --
+        add `days` to the end date of each chosen PPPoE customer's current
+        subscription, to make up for downtime on our side. Admin only; no
+        payment is recorded.
+
+        Per customer, their latest PPPoE subscription that is active or
+        expired (admin-suspended and cancelled ones are left alone):
+          - still running: the end date moves out by `days`. Written with
+            QuerySet.update() -- nothing changes on the router while they
+            stay connected, and with "all" that's hundreds of rows, which a
+            save() each would turn into hundreds of router calls;
+          - expired, and the extra days reach past now: reactivated (saved,
+            so the signal switches them back on; an unreachable router is
+            retried in the background, apps.billing.activation);
+          - expired longer ago than `days`: skipped, still expired.
+        Whole days keep a midnight expiry on midnight. One audit row records
+        the batch (update() bypasses the per-row audit signal), the staff
+        alert number gets one summary, and with `notify` each customer is
+        told their new end date.
+        """
+        from datetime import timedelta
+        from django.db.models import Max
+        from apps.audit import context as audit_context
+        from apps.audit.signals import create_row
+        from apps.billing.activation import deferrable_activation, deferred_note
+        from apps.billing.models import Subscription
+        from apps.billing.services import start_fresh_usage_period
+        from apps.notifications.tasks import send_customer_account_notice, send_staff_alert
+
+        if not (request.user.is_superuser or getattr(request.user, 'role', '') == 'admin'):
+            return Response({'error': 'Only an admin can extend subscriptions in bulk.'},
+                            status=status.HTTP_403_FORBIDDEN)
+        try:
+            days = int(request.data.get('days'))
+        except (TypeError, ValueError):
+            days = 0
+        if not 1 <= days <= 90:
+            return Response({'error': 'Enter the number of days to add (1 to 90).'}, status=status.HTTP_400_BAD_REQUEST)
+        reason = (request.data.get('reason') or '').strip()[:200]
+        notify = str(request.data.get('notify', True)).lower() not in ('false', '0', 'no', '')
+
+        subs = Subscription.objects.filter(plan__service_type='pppoe', status__in=['active', 'expired'],
+                                           customer__is_staff=False)
+        if request.data.get('all') in (True, 'true', '1', 1):
+            scope = 'all PPPoE customers'
+        else:
+            ids = [int(i) for i in (request.data.get('customer_ids') or []) if str(i).isdigit()]
+            if not ids:
+                return Response({'error': 'Tick the customers to extend, or choose all.'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            subs = subs.filter(customer_id__in=ids)
+            scope = f'{len(ids)} selected customer(s)'
+
+        # Each customer's current PPPoE subscription: the one ending last.
+        latest = {row['customer_id']: row['last'] for row in subs.values('customer_id').annotate(last=Max('expiry_date'))}
+        chosen = [s for s in subs.select_related('customer', 'plan').order_by('customer_id', '-expiry_date', '-pk')
+                  if latest.get(s.customer_id) == s.expiry_date]
+        seen, current = set(), []
+        for s in chosen:
+            if s.customer_id not in seen:
+                seen.add(s.customer_id)
+                current.append(s)
+
+        now = timezone.now()
+        delta = timedelta(days=days)
+        extended, reactivated, skipped = [], [], []
+        with deferrable_activation() as deferred, transaction.atomic():
+            running = [s for s in current if s.status == 'active' and s.expiry_date > now]
+            if running:
+                Subscription.objects.filter(pk__in=[s.pk for s in running]).update(expiry_date=F('expiry_date') + delta)
+                for s in running:
+                    s.expiry_date += delta
+                extended = running
+            for s in current:
+                if s in running:
+                    continue
+                if s.expiry_date + delta <= now:
+                    skipped.append(s)
+                    continue
+                s.expiry_date += delta
+                s.status = 'active'
+                start_fresh_usage_period(s)
+                s.save()  # signal switches them back on (deferred if the router is down)
+                reactivated.append(s)
+
+            create_row(action='update', model='billing.Subscription', object_id='bulk',
+                       object_repr=f'Compensation: +{days} day(s) for {scope}',
+                       changes={'days': days, 'reason': reason,
+                                'extended': [s.customer.username for s in extended][:500],
+                                'reactivated': [s.customer.username for s in reactivated][:500],
+                                'skipped_still_expired': [s.customer.username for s in skipped][:500]},
+                       **audit_context.actor_fields())
+
+            done = extended + reactivated
+            summary = (f"{request.user.username} added {days} day(s) to {len(done)} PPPoE subscription(s)"
+                       + (f" ({len(reactivated)} reactivated)" if reactivated else '')
+                       + (f"; {len(skipped)} still expired" if skipped else '')
+                       + (f". Reason: {reason}" if reason else '.'))
+            notices = [(s.customer_id, s.pk, s.plan.name, timezone.localtime(s.expiry_date).strftime('%d %b %Y %H:%M'),
+                        'reactivated' if s in reactivated else 'extended') for s in done] if notify else []
+            what = f"extended by {days} day{'s' if days != 1 else ''} to make up for the service interruption"
+
+            def queue():
+                send_staff_alert.delay(summary)
+                for customer_id, sub_id, plan_name, expiry, kind in notices:
+                    send_customer_account_notice.delay(
+                        customer_id, 'subscription_extended',
+                        {'plan': plan_name, 'expiry': expiry,
+                         'action': what if kind == 'extended' else f"reactivated and {what}"},
+                        'subscription_extended', subscription_id=sub_id)
+            transaction.on_commit(queue, robust=True)
+
+        message = f"Added {days} day{'s' if days != 1 else ''} to {len(done)} subscription{'s' if len(done) != 1 else ''}"
+        if reactivated:
+            message += f", {len(reactivated)} of them reactivated"
+        if skipped:
+            message += f". {len(skipped)} expired more than {days} day{'s' if days != 1 else ''} ago, so they're still expired"
+        message += '.' + deferred_note(deferred)
+        return Response({
+            'success': True, 'message': message,
+            'extended': len(extended), 'reactivated': len(reactivated), 'skipped': len(skipped),
         })
 
     @action(detail=True, methods=['post'])
@@ -865,8 +969,12 @@ class SubscriberViewSet(
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        from apps.billing.activation import deferrable_activation, deferred_note
         try:
-            subscription, credited = purchase_plan_from_balance(customer, plan)
+            # Paid from balance by staff: recorded even if a router is
+            # unreachable, switched on there once it answers.
+            with deferrable_activation() as deferred:
+                subscription, credited = purchase_plan_from_balance(customer, plan)
         except InsufficientBalance as e:
             return Response({
                 'error': f"Insufficient balance: KES {e.available} available, KES {e.required} required for {plan.name}."
@@ -886,12 +994,12 @@ class SubscriberViewSet(
             status='completed',
             notes=(
                 f"Plan switch to {plan.name} by {request.user.username}"
-                + (f" (KES {credited} credited from previous plan)" if credited else "")
+                + (f" (net cost KES {plan.price - credited} after the switch credit)" if credited else "")
             ),
         )
 
         return Response({
             'success': True,
-            'message': f'{customer.username} switched to {plan.name}',
+            'message': f'{customer.username} switched to {plan.name}' + deferred_note(deferred),
             'account_balance': customer.account_balance,
         })

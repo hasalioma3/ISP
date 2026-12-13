@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import toast from 'react-hot-toast';
-import { voucherAPI, billingAPI, paymentAPI } from '../../services/api';
+import { voucherAPI, billingAPI, paymentAPI, freeTrialAPI } from '../../services/api';
 import { useSiteSettings } from '../../hooks/useSiteSettings';
 import { formatPlanDuration } from '../../components/savanna/format';
 
@@ -75,6 +75,9 @@ const CaptivePortal: React.FC = () => {
     const [processingPayment, setProcessingPayment] = useState(false);
     const [paymentSuccess, setPaymentSuccess] = useState(false);
     const [pollTimedOut, setPollTimedOut] = useState(false);
+    // Hotspot free trial (admin-configured): minutes on offer, 0 = off.
+    const [trialMinutes, setTrialMinutes] = useState(0);
+    const [startingTrial, setStartingTrial] = useState(false);
 
     // Relative path so the portal works via IP or domain (nginx proxies /api).
     const API_URL = '/api';
@@ -82,6 +85,7 @@ const CaptivePortal: React.FC = () => {
     useEffect(() => {
         checkStatus();
         fetchPlans();
+        freeTrialAPI.get().then((r) => setTrialMinutes(r.data.enabled ? r.data.minutes : 0)).catch(() => setTrialMinutes(0));
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [mac]);
 
@@ -233,6 +237,24 @@ const CaptivePortal: React.FC = () => {
         }
     };
 
+    // Free trial: same phone + device account as a purchase, so buying a
+    // package afterwards just carries on from it.
+    const handleFreeTrial = async () => {
+        if (!mac) { toast.error('Your device could not be identified. Reconnect to the WiFi and try again.'); return; }
+        if (!phone) { toast.error('Enter your phone number first, e.g. 712 345 678.'); return; }
+        setStartingTrial(true);
+        try {
+            const res = await freeTrialAPI.claim(mac, phone);
+            toast.success(res.data.message);
+            if (res.data.username) doLogin(res.data.username, res.data.password);
+            else await checkStatus();
+        } catch (error: any) {
+            toast.error(error.response?.data?.error || 'Could not start the free trial', { duration: 6000 });
+        } finally {
+            setStartingTrial(false);
+        }
+    };
+
     const resetPayment = () => { setPaymentSuccess(false); setPollTimedOut(false); };
     const company = siteSettings?.company_name || 'WiFi';
 
@@ -379,6 +401,35 @@ const CaptivePortal: React.FC = () => {
                             </>
                         )}
                     </form>
+                )}
+
+                {/* Free trial */}
+                {trialMinutes > 0 && !paymentSuccess && (
+                    <section className="mt-6 rounded-card border border-dashed border-primary/40 bg-accent p-5 text-center">
+                        <h2 className="text-[16px] font-bold text-foreground">Not sure yet? Try it free</h2>
+                        <p className="mt-1 text-[13.5px] text-muted-foreground">
+                            Get {trialMinutes} minutes of internet on us{plans.length > 0 ? ' — enter your phone number above' : ''}.
+                        </p>
+                        {plans.length === 0 && (
+                            <input
+                                type="tel"
+                                inputMode="tel"
+                                aria-label="Phone number"
+                                placeholder="712 345 678"
+                                value={phoneNumber}
+                                onChange={(e) => setPhoneNumber(e.target.value)}
+                                className="num mt-3 h-12 w-full rounded-full border border-input bg-card px-5 text-[16px] focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            />
+                        )}
+                        <button
+                            type="button"
+                            onClick={handleFreeTrial}
+                            disabled={startingTrial}
+                            className="mt-3 flex h-12 w-full items-center justify-center rounded-full bg-primary text-[15px] font-semibold text-primary-foreground disabled:opacity-60"
+                        >
+                            {startingTrial ? <Spinner className="h-5 w-5" /> : `Start ${trialMinutes} free minutes`}
+                        </button>
+                    </section>
                 )}
 
                 {/* Voucher */}

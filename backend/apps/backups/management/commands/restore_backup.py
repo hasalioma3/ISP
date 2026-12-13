@@ -24,6 +24,9 @@ from pathlib import Path
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
+# Where the current database waits while a backup is restored (see _restore_db).
+ASIDE = 'public_before_restore'
+
 
 def _safe_extract(tar, dest):
     dest = Path(dest).resolve()
@@ -99,15 +102,25 @@ class Command(BaseCommand):
         if (folder / 'database.dump').exists():
             if 'postgresql' not in db['ENGINE']:
                 raise CommandError('The backup is a PostgreSQL dump but this server uses SQLite')
-            env = {**os.environ, 'PGPASSWORD': db.get('PASSWORD') or ''}
-            cmd = ['pg_restore', '--clean', '--if-exists', '--no-owner', '--no-privileges', '--no-password',
-                   '-h', db.get('HOST') or 'localhost', '-p', str(db.get('PORT') or 5432), '-U', db.get('USER') or '',
-                   '-d', db['NAME'], str(folder / 'database.dump')]
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-            # pg_restore exits 1 for harmless warnings (e.g. extension comments); show them but only fail on errors.
-            errors = [l for l in proc.stderr.splitlines() if 'error' in l.lower() and 'does not exist' not in l]
-            if proc.returncode != 0 and errors:
-                raise CommandError('pg_restore failed:\n' + '\n'.join(errors[:20]))
+            # Restore into an EMPTY schema rather than `pg_restore --clean`.
+            # --clean only drops the objects that are in the dump, so when
+            # this server's database is newer than the backup (a migration
+            # since then added e.g. Expense.charge_transaction -> transactions)
+            # the newer foreign keys block dropping the old tables
+            # ("cannot drop constraint transactions_pkey ... other objects
+            # depend on it"), the old tables survive, and the backup's rows
+            # get COPY'd on top of them -- duplicates, broken unique indexes.
+            # So the current schema is renamed out of the way first and only
+            # dropped once the restore has succeeded; on failure it is put
+            # back, leaving the server exactly as it was before.
+            self._set_aside_schema()
+            try:
+                self._pg_restore(db, folder / 'database.dump')
+            except BaseException:
+                self.stdout.write('Restore failed: putting the previous database back.')
+                self._schema_sql(f'DROP SCHEMA IF EXISTS public CASCADE; ALTER SCHEMA {ASIDE} RENAME TO public;')
+                raise
+            self._schema_sql(f'DROP SCHEMA {ASIDE} CASCADE;')
             self.stdout.write(self.style.SUCCESS('Database restored'))
         elif (folder / 'database.sqlite3').exists():
             from django.db import connection
@@ -116,3 +129,52 @@ class Command(BaseCommand):
             self.stdout.write(self.style.SUCCESS('Database restored'))
         else:
             raise CommandError('No database in this archive')
+
+    def _schema_sql(self, sql):
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute(sql)
+        # Close so Django never reuses a session whose search_path/cached
+        # plans point at the schema that was just renamed or dropped.
+        connection.close()
+
+    def _set_aside_schema(self):
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute('SELECT 1 FROM pg_namespace WHERE nspname = %s', [ASIDE])
+            leftover = cur.fetchone()
+        if leftover:
+            # Only a restore that was killed mid-way (power cut, container
+            # stopped) leaves this behind -- and then it may hold the only
+            # good copy of the data, so don't guess: tell the operator.
+            raise CommandError(
+                f'A schema named "{ASIDE}" already exists: an earlier restore was interrupted and it holds '
+                'the database as it was before that restore. If the site works, drop it '
+                f'(DROP SCHEMA {ASIDE} CASCADE;). If not, put it back '
+                f'(DROP SCHEMA public CASCADE; ALTER SCHEMA {ASIDE} RENAME TO public;). Then restore again.')
+        # CREATE SCHEMA as the app's DB user (who owns the database) gives it
+        # the same rights the default public schema gives the database owner.
+        self._schema_sql(f'ALTER SCHEMA public RENAME TO {ASIDE}; CREATE SCHEMA public;')
+
+    def _pg_restore(self, db, dump):
+        env = {**os.environ, 'PGPASSWORD': db.get('PASSWORD') or ''}
+        cmd = ['pg_restore', '--no-owner', '--no-privileges', '--no-password',
+               '-h', db.get('HOST') or 'localhost', '-p', str(db.get('PORT') or 5432), '-U', db.get('USER') or '',
+               '-d', db['NAME'], str(dump)]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        # pg_restore exits 1 for harmless warnings (e.g. extension comments); show them but only fail on errors.
+        # Also harmless: a newer pg_dump (the image's Debian client is 17) writes
+        # session settings an older server doesn't know -- `SET transaction_timeout`
+        # against Postgres 15 -- which pg_restore reports as an error, then carries
+        # on and restores everything. Its closing "errors ignored on restore: N"
+        # summary line is noise once the real lines are filtered. 'schema "public"
+        # already exists' covers dumps that create the public schema themselves.
+        harmless = ('does not exist', 'unrecognized configuration parameter', 'errors ignored on restore',
+                    'schema "public" already exists')
+        lines = proc.stderr.splitlines()
+        errors = [l for l in lines if 'error' in l.lower() and not any(h in l for h in harmless)]
+        for l in lines:
+            if l.strip():
+                self.stdout.write(f'  {l}')
+        if proc.returncode != 0 and errors:
+            raise CommandError('pg_restore failed:\n' + '\n'.join(errors[:20]))

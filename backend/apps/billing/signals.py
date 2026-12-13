@@ -4,7 +4,7 @@ from django.db import transaction
 from django.utils import timezone
 from django.dispatch import receiver
 from apps.billing.models import BillingPlan
-from apps.network.tasks import sync_plan_to_routers
+from apps.network.tasks import sync_plan_to_routers, reconcile_plan_fup
 import logging
 
 logger = logging.getLogger(__name__)
@@ -32,6 +32,18 @@ def sync_plan_on_save(sender, instance, created, **kwargs):
     already has).
     """
     transaction.on_commit(lambda: _queue_plan_sync(instance.id))
+    if not created:
+        # A FUP removed or its limit raised: lift it from whoever is now
+        # under the new limit (see reconcile_plan_fup). Cheap no-op when
+        # nobody on the plan is throttled.
+        transaction.on_commit(lambda: _queue_fup_reconcile(instance.id))
+
+
+def _queue_fup_reconcile(plan_id):
+    try:
+        reconcile_plan_fup.delay(plan_id)
+    except Exception:
+        logger.exception("Could not queue FUP reconcile for billing plan %s", plan_id)
 
 @receiver(m2m_changed, sender=BillingPlan.routers.through)
 def sync_plan_on_routers_change(sender, instance, action, **kwargs):
@@ -58,7 +70,14 @@ def sync_subscription_on_save(sender, instance, created, **kwargs):
     ).exists()
 
     if instance.status == 'active' and not instance.is_expired:
-        network_automation.activate_customer(instance.customer, instance.plan)
+        try:
+            network_automation.activate_customer(instance.customer, instance.plan)
+        except Exception as e:
+            # Paid plans are recorded even if a router can't be reached
+            # (apps.billing.activation); anything else still fails.
+            from apps.billing import activation
+            if not activation.defer(instance, e):
+                raise
         if is_latest and instance.customer.status != 'active':
             instance.customer.status = 'active'
             instance.customer.save(update_fields=['status'])
@@ -79,7 +98,9 @@ def sync_subscription_on_save(sender, instance, created, **kwargs):
         # raise here would roll back this very save() and leave the
         # subscription stuck 'active' forever, retried every minute by
         # check_expired_subscriptions with no way to ever succeed.
-        result = network_automation.suspend_customer(instance.customer)
+        # A plan that ran out parks PPPoE customers on the renewal portal
+        # (where the router has it on); cancelled/suspended ones are cut off.
+        result = network_automation.suspend_customer(instance.customer, portal=instance.status == 'expired')
         if not result.get('success'):
             logger.error(f"Failed to suspend {instance.customer.username} on expiry: {result.get('error')}")
         if is_latest:

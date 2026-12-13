@@ -267,6 +267,17 @@ class SuperadminEmailTests(TestCase):
         plans = {r[0]: r for r in sections[0][2]}
         self.assertEqual(plans['Home 10'][1], 1)
         self.assertIn('Credited to balance (no plan)', plans)
+        # Positive balances only, largest first; zero/negative and staff left out.
+        Customer.objects.filter(pk=c.pk).update(account_balance=150)
+        Customer.objects.create(username='rich', account_balance=900)
+        Customer.objects.create(username='zero', account_balance=0)
+        Customer.objects.create(username='staffer', is_staff=True, account_balance=500)
+        summary, sections = daily_report(timezone.localdate())
+        self.assertEqual(dict(summary)['Customer balances held'], '2 customers (KES 1,050.00)')
+        heading, cols, rows = sections[2]
+        self.assertEqual(heading, 'Customers with a positive balance')
+        self.assertEqual([r[1] for r in rows], ['rich', 'grace'])
+        self.assertEqual(rows[0][-1], 'KES 900.00')
         with self.sent() as send:
             self.assertEqual(send_daily_report(force=True), 1)
         kwargs = send.call_args.kwargs
@@ -614,3 +625,97 @@ class RenewalReminderTests(TestCase):
             self.assertEqual(send_expired_followup(force=True), 2)
         self.assertEqual(sorted(c.args[0] for c in sms.call_args_list), ['0711000001', '0711000002'])
         self.assertIn('Grace', sms.call_args.args[1])
+
+
+@override_settings(NOTIFICATIONS_ENCRYPTION_KEY=Fernet.generate_key().decode())
+class WelcomeMessageTests(TestCase):
+    OK = {'success': True, 'data': {}}
+
+    def setUp(self):
+        from apps.customers.models import Customer
+        self.customer = Customer.objects.create(username='amina', first_name='Amina', phone_number='0722000009',
+                                                email='amina@example.com', telegram_chat_id='555',
+                                                service_type='pppoe')
+
+    def send(self, password='s3cret'):
+        from apps.notifications.tasks import send_welcome_notification
+        with patch('apps.notifications.dispatch.AfricasTalkingService.send_sms', return_value=self.OK) as sms, \
+             patch('apps.notifications.dispatch.TelegramService.send_message', return_value=self.OK) as tg, \
+             patch('apps.notifications.dispatch.EmailService.send_email', return_value=self.OK) as email, \
+             patch('apps.notifications.dispatch._send_whatsapp', return_value=self.OK) as wa:
+            send_welcome_notification(self.customer.id, password)
+        return {'sms': sms, 'telegram': tg, 'email': email, 'whatsapp': wa}
+
+    def test_uses_chosen_channels_and_custom_wording(self):
+        from apps.notifications.models import MessageTemplate
+        NotificationSettings.objects.update_or_create(pk=1, defaults={'welcome_channels': 'whatsapp,email'})
+        MessageTemplate.objects.create(kind='system', key='welcome', name='Welcome',
+                                       body='Karibu {first_name}! {login_details}')
+        sent = self.send()
+        self.assertFalse(sent['sms'].called)
+        self.assertFalse(sent['telegram'].called)
+        self.assertEqual(sent['whatsapp'].call_args.args, ('0722000009', 'Karibu Amina! Your login: amina / s3cret'))
+        self.assertEqual(sent['email'].call_args.args[0], 'amina@example.com')
+
+    def test_no_password_leaves_no_gap_and_default_channels(self):
+        sent = self.send(password=None)
+        msg = sent['sms'].call_args.args[1]
+        self.assertNotIn('  ', msg)
+        self.assertNotIn('login', msg.lower())
+        self.assertEqual(sent['telegram'].call_args.args[0], '555')  # default sms,telegram
+
+    def test_disabled_sends_nothing(self):
+        NotificationSettings.objects.update_or_create(pk=1, defaults={'welcome_enabled': False})
+        self.assertFalse(any(m.called for m in self.send().values()))
+
+    def test_settings_api_rejects_no_channels(self):
+        from rest_framework.test import APIClient
+        from apps.customers.models import Customer
+        admin = Customer.objects.create_superuser(username='boss', password='x', email='b@example.com')
+        client = APIClient()
+        client.force_authenticate(admin)
+        self.assertEqual(client.patch('/api/notifications/settings/', {'welcome_channels': ''}, format='json').status_code, 400)
+        res = client.patch('/api/notifications/settings/', {'welcome_channels': 'telegram,sms'}, format='json')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['welcome_channels'], 'telegram,sms')
+
+
+@override_settings(NOTIFICATIONS_ENCRYPTION_KEY=Fernet.generate_key().decode(),
+                   CAPTIVE_PORTAL_URL='https://portal.example.com/portal', CUSTOMER_PORTAL_URL='')
+class LoginDetailsTests(TestCase):
+    OK = {'success': True, 'data': {}}
+
+    def send(self, customer):
+        from apps.notifications.tasks import send_login_details
+        with patch('apps.notifications.dispatch.AfricasTalkingService.send_sms', return_value=self.OK) as sms, \
+             patch('apps.notifications.dispatch.TelegramService.send_message', return_value=self.OK) as tg, \
+             patch('apps.notifications.dispatch.EmailService.send_email', return_value=self.OK) as email, \
+             patch('apps.notifications.dispatch._send_whatsapp', return_value={'success': False}) as wa:
+            send_login_details(customer.id, 'K7Q2MX9P')
+        return {'sms': sms, 'telegram': tg, 'email': email, 'whatsapp': wa}
+
+    def test_sent_to_phone_and_email_even_with_welcome_off(self):
+        from apps.customers.models import Customer
+        NotificationSettings.objects.update_or_create(pk=1, defaults={'welcome_enabled': False,
+                                                                      'welcome_channels': 'telegram'})
+        c = Customer.objects.create(username='wanjiru', first_name='Wanjiru', phone_number='0712345678',
+                                    email='w@example.com', service_type='pppoe',
+                                    pppoe_username='wanjiru', pppoe_password='K7Q2MX9P')
+        sent = self.send(c)
+        self.assertFalse(sent['telegram'].called)  # no chat linked
+        phone, msg = sent['sms'].call_args.args
+        self.assertEqual(phone, '0712345678')
+        self.assertIn('https://portal.example.com/login', msg)
+        self.assertIn('username: wanjiru, password: K7Q2MX9P', msg)
+        self.assertIn('PPPoE login', msg)
+        self.assertEqual(sent['email'].call_args.args[0], 'w@example.com')
+
+    def test_no_email_means_phone_only_and_whatsapp_falls_back_to_sms(self):
+        from apps.customers.models import Customer
+        NotificationSettings.objects.update_or_create(pk=1, defaults={'welcome_channels': 'whatsapp'})
+        c = Customer.objects.create(username='otieno', phone_number='0711000000', service_type='pppoe',
+                                    pppoe_username='otieno', pppoe_password='x')
+        sent = self.send(c)
+        self.assertTrue(sent['whatsapp'].called)
+        self.assertTrue(sent['sms'].called)
+        self.assertFalse(sent['email'].called)

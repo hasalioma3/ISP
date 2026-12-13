@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { analyticsAPI, adminAPI, billingAPI } from '../../services/api';
-import { Loader2, ShieldAlert, ChevronLeft, ChevronRight, Smartphone, Store, UserPlus, X, Search, Calendar } from 'lucide-react';
-import { format, subDays } from 'date-fns';
+import { Loader2, ShieldAlert, ChevronLeft, ChevronRight, Smartphone, Store, UserPlus, X, Search } from 'lucide-react';
+import { format } from 'date-fns';
+import PeriodPicker, { thisMonth } from '../../components/PeriodPicker';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '../../store/authStore';
 import ExportMenu from '../../components/ExportMenu';
@@ -49,9 +50,10 @@ export default function Payments() {
     // C2B payers' hashed phone numbers), not just revenue totals, so the
     // admin/sales split used elsewhere (e.g. Reports) isn't strict enough.
     const isAdmin = !!user?.is_superuser || user?.role === 'admin';
-    // Period filter (defaults to this month); both ends inclusive, Nairobi days.
-    const [startDate, setStartDate] = useState(format(new Date(), 'yyyy-MM-01'));
-    const [endDate, setEndDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+    // Period filter (defaults to the whole current month); both ends
+    // inclusive, Nairobi days. Empty start and end mean all time.
+    const [startDate, setStartDate] = useState(() => thisMonth().start);
+    const [endDate, setEndDate] = useState(() => thisMonth().end);
     const setRange = (start: string, end: string) => { setStartDate(start); setEndDate(end); setPage(1); };
 
     const { data, isLoading, isError, error } = useQuery({
@@ -82,33 +84,7 @@ export default function Payments() {
             <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
                 <h1 className="text-2xl font-bold">Payments</h1>
                 <div className="flex flex-wrap items-center gap-2">
-                    {[
-                        { label: 'Today', start: format(new Date(), 'yyyy-MM-dd') },
-                        { label: '7 days', start: format(subDays(new Date(), 6), 'yyyy-MM-dd') },
-                        { label: 'This month', start: format(new Date(), 'yyyy-MM-01') },
-                        { label: 'All', start: '' },
-                    ].map((r) => {
-                        const active = startDate === r.start && (r.start ? endDate === format(new Date(), 'yyyy-MM-dd') : !endDate);
-                        return (
-                            <button
-                                key={r.label}
-                                onClick={() => setRange(r.start, r.start ? format(new Date(), 'yyyy-MM-dd') : '')}
-                                className={`h-9 rounded-full px-3.5 text-[13px] font-semibold ${active ? 'bg-primary text-primary-foreground' : 'bg-chip text-muted-foreground hover:text-foreground'}`}
-                            >
-                                {r.label}
-                            </button>
-                        );
-                    })}
-                    <div className="flex h-10 items-center gap-2 rounded-full border border-input bg-card px-3">
-                        <Calendar className="h-4 w-4 text-muted-foreground" />
-                        <input type="date" aria-label="From" value={startDate} max={endDate || undefined}
-                            onChange={(e) => setRange(e.target.value, endDate)}
-                            className="bg-transparent text-[13px] text-foreground focus:outline-none" />
-                        <span className="text-muted-foreground">–</span>
-                        <input type="date" aria-label="To" value={endDate} min={startDate || undefined}
-                            onChange={(e) => setRange(startDate, e.target.value)}
-                            className="bg-transparent text-[13px] text-foreground focus:outline-none" />
-                    </div>
+                    <PeriodPicker value={{ start: startDate, end: endDate }} onChange={(p) => setRange(p.start, p.end)} allowAll />
                     <ExportMenu
                         path="/analytics/recent-payments/"
                         params={{ start_date: startDate || undefined, end_date: endDate || undefined }}
@@ -272,6 +248,15 @@ function AssignPaymentModal({ payment, onClose, onAssigned }: { payment: Payment
     const [search, setSearch] = useState('');
     const [selected, setSelected] = useState<any | null>(null);
     const [planId, setPlanId] = useState<string>('');
+    // Optionally save the paying number on the customer so their next till
+    // payment from it matches automatically. M-Pesa only sends a hash of the
+    // number, so it's typed in (asked from the customer) and the server
+    // checks it against that hash before saving.
+    const [linkPhone, setLinkPhone] = useState('');
+    const [phoneSlot, setPhoneSlot] = useState<'primary' | 'secondary'>('secondary');
+    useEffect(() => {
+        setPhoneSlot(selected && !selected.phone_number ? 'primary' : 'secondary');
+    }, [selected]);
 
     const { data, isLoading } = useQuery({
         queryKey: ['assign-payment-search', search],
@@ -298,7 +283,8 @@ function AssignPaymentModal({ payment, onClose, onAssigned }: { payment: Payment
     }, [selected, plans, payment.amount]);
 
     const assignMutation = useMutation({
-        mutationFn: () => adminAPI.assignC2BPayment(payment.c2b_payment_id!, selected.id, planId ? Number(planId) : undefined),
+        mutationFn: () => adminAPI.assignC2BPayment(payment.c2b_payment_id!, selected.id, planId ? Number(planId) : undefined,
+            linkPhone.trim() ? { phone: linkPhone.trim(), slot: phoneSlot } : undefined),
         onSuccess: (res) => {
             toast.success(res.data.message || 'Payment assigned');
             onAssigned();
@@ -360,7 +346,7 @@ function AssignPaymentModal({ payment, onClose, onAssigned }: { payment: Payment
                                         <span className="min-w-0">
                                             <span className="block font-medium text-foreground truncate">{c.full_name || c.username}</span>
                                             <span className="block text-muted-foreground text-xs truncate">
-                                                {c.username} &middot; {c.phone_number || 'no phone'} &middot; {String(c.service_type).toUpperCase()}
+                                                {c.username} &middot; {c.phone_number || 'no phone'}{c.secondary_phone_number ? ` / ${c.secondary_phone_number}` : ''} &middot; {String(c.service_type).toUpperCase()}
                                             </span>
                                         </span>
                                         {selected?.id === c.id && <UserPlus className="h-4 w-4 text-primary shrink-0" />}
@@ -383,6 +369,37 @@ function AssignPaymentModal({ payment, onClose, onAssigned }: { payment: Payment
                             </select>
                             <p className="text-xs text-muted-foreground mt-1">
                                 A plan is paid from this payment plus any balance the subscriber already has.
+                            </p>
+                        </div>
+                    )}
+
+                    {selected && (
+                        <div>
+                            <label className="block text-sm font-medium text-foreground/80 mb-1">
+                                Save the paying number to {selected.username} (optional)
+                            </label>
+                            <div className="flex gap-2">
+                                <input
+                                    type="tel"
+                                    placeholder="0712345678"
+                                    className="flex-1 min-w-0 border rounded-lg px-3 py-2 text-sm"
+                                    value={linkPhone}
+                                    onChange={(e) => setLinkPhone(e.target.value)}
+                                />
+                                <select
+                                    className="border rounded-lg px-2 py-2 text-sm"
+                                    value={phoneSlot}
+                                    onChange={(e) => setPhoneSlot(e.target.value as 'primary' | 'secondary')}
+                                    disabled={!linkPhone.trim()}
+                                >
+                                    <option value="primary">as primary</option>
+                                    <option value="secondary">as secondary</option>
+                                </select>
+                            </div>
+                            <p className="text-xs text-muted-foreground mt-1">
+                                Ask the customer which number they paid from. It's checked against M-Pesa's record of
+                                this payment before saving, and their next payments from it are matched automatically.
+                                {selected.phone_number && ` Now: ${selected.phone_number}${selected.secondary_phone_number ? ` / ${selected.secondary_phone_number}` : ''}.`}
                             </p>
                         </div>
                     )}

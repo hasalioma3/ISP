@@ -116,6 +116,76 @@ services:
     # http://whatsapp_service:3000. Never publish this; Django proxies
     # status/QR to the browser through an authenticated endpoint.
 
+  # --- TR-069 (GenieACS): remote management of customer routers (apps/tr069) ---
+  # One image (genieacs-service/Dockerfile) run as three services by
+  # `command:`, like backend/celery_worker/celery_beat. Sized for the Pi:
+  # MongoDB's cache is capped (by default it takes half the RAM) and the
+  # image is 4.4, the last MongoDB that runs on a Pi 4's CPU (5.0+ needs
+  # ARMv8.2, i.e. a Pi 5).
+  genieacs_mongo:
+    image: mongo:4.4
+    command: ["mongod", "--wiredTigerCacheSizeGB", "0.25"]
+    volumes:
+      - genieacs_mongo_data:/data/db
+    restart: always
+    networks:
+      - isp_network
+    # No `ports:` -- reached only by the genieacs_* services.
+
+  genieacs_cwmp:
+    build: ./genieacs-service
+    command: genieacs-cwmp
+    environment:
+      GENIEACS_MONGODB_CONNECTION_URL: mongodb://genieacs_mongo/genieacs
+      # One process, not one per CPU core (the default): plenty for a few
+      # hundred routers, and each extra one costs ~60 MB on the Pi.
+      GENIEACS_CWMP_WORKER_PROCESSES: "1"
+    depends_on:
+      - genieacs_mongo
+    restart: always
+    ports:
+      # Where customer routers connect (their "ACS URL"): must be reachable
+      # from the customers' WAN side through the MikroTik, nothing more --
+      # don't forward it from the internet.
+      - "7547:7547"
+    networks:
+      - isp_network
+
+  genieacs_nbi:
+    build: ./genieacs-service
+    command: genieacs-nbi
+    environment:
+      GENIEACS_MONGODB_CONNECTION_URL: mongodb://genieacs_mongo/genieacs
+      # One process, not one per CPU core (the default): plenty for a few
+      # hundred routers, and each extra one costs ~60 MB on the Pi.
+      GENIEACS_NBI_WORKER_PROCESSES: "1"
+    depends_on:
+      - genieacs_mongo
+    restart: always
+    networks:
+      - isp_network
+    # No `ports:` -- GenieACS's admin API has no auth; only backend/celery
+    # reach it, as http://genieacs_nbi:7557. Never publish this.
+
+  genieacs_fs:
+    build: ./genieacs-service
+    command: genieacs-fs
+    environment:
+      GENIEACS_MONGODB_CONNECTION_URL: mongodb://genieacs_mongo/genieacs
+      # One process, not one per CPU core (the default): plenty for a few
+      # hundred routers, and each extra one costs ~60 MB on the Pi.
+      GENIEACS_FS_WORKER_PROCESSES: "1"
+      # The address routers download firmware from, e.g.
+      # http://192.168.58.252:7567/ -- set GENIEACS_FS_URL_PREFIX in the env file.
+      GENIEACS_FS_URL_PREFIX: ${GENIEACS_FS_URL_PREFIX:-}
+    depends_on:
+      - genieacs_mongo
+    restart: always
+    ports:
+      - "7567:7567"
+    networks:
+      - isp_network
+
 # Fixed, small subnets instead of Docker's automatic /16s: an automatic
 # pick landed on 172.18.0.0/16, which swallowed the 172.18.251.0/24 range
 # UISP (on the same Pi) hard-codes for its own networks, so UISP couldn't
@@ -149,3 +219,6 @@ volumes:
   backup_volume:
     external: true
     name: ${ISP_BACKUP_VOLUME:-isp_backup_volume}
+  genieacs_mongo_data:
+    external: true
+    name: ${ISP_GENIEACS_VOLUME:-isp_genieacs_mongo_data}

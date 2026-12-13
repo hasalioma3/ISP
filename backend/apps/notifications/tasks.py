@@ -95,7 +95,7 @@ def send_with_fallback(customer, message, event_type, channels, sms_fallback, su
     """
     delivered = False
     for channel in channels:
-        recipient = customer.email if channel == 'email' else customer.phone_number
+        recipient = {'email': customer.email, 'telegram': customer.telegram_chat_id}.get(channel, customer.phone_number)
         if not recipient:
             continue
         result = send_and_log(channel=channel, recipient=recipient, message=message, event_type=event_type,
@@ -174,6 +174,11 @@ def send_expiry_reminders(force=False):
         if Subscription.objects.filter(
             customer=sub.customer, status__in=['active', 'pending'], expiry_date__gt=sub.expiry_date
         ).exclude(pk=sub.pk).exists():
+            continue
+        # Money on account covers it: renewed automatically at expiry
+        # (auto_renew_from_balance), so no "please pay" message.
+        if (sub.status == 'active' and sub.plan.is_active
+                and sub.customer.account_balance >= sub.plan.price):
             continue
         if NotificationLog.objects.filter(
             subscription=sub, event_type='expiry_reminder', created_at__date=today
@@ -308,55 +313,130 @@ def send_expired_followup(force=False):
 @shared_task
 def send_welcome_notification(customer_id, plain_password=None):
     """
-    Sent once, right after a new customer is created -- enqueued explicitly
-    from each of the three creation call sites (public registration,
-    ManualSubscriptionView, VoucherRedeemView) via transaction.on_commit,
-    rather than a post_save signal: all three call Customer.objects.create()
-    first and only set the password/pppoe/hotspot credentials on a second
+    Sent once, right after a voucher customer is created (VoucherRedeemView)
+    -- enqueued explicitly via transaction.on_commit rather than a post_save
+    signal: it calls Customer.objects.create()
+    first and only sets the password/hotspot credentials on a second
     .save() afterwards, so a created=True signal would fire before there's
     anything useful to send.
 
-    Tries every channel the customer has available (not just one) since
-    reach matters most for a one-time welcome. A voucher-redeemed hotspot
-    customer typically has no phone and no linked Telegram chat yet -- that
-    cleanly no-ops (logged, not an error); they get their password from the
-    UI response directly instead.
+    Wording is the 'welcome' message template and the channels are the
+    ones chosen in Settings -> Notifications -> Welcome message (every
+    chosen channel the customer has an address for, since reach matters
+    most for a one-time welcome; SMS as the fallback if none got through).
+    A voucher-redeemed hotspot customer typically has no phone and no
+    linked Telegram chat yet -- that cleanly no-ops (logged, not an error);
+    they get their password from the UI response directly instead.
     """
+    import re
     from apps.customers.models import Customer
+    from apps.notifications.templates import render
 
+    cfg = NotificationSettings.load()
+    if not cfg.welcome_enabled:
+        return
     customer = Customer.objects.filter(id=customer_id).first()
     if not customer:
         logger.warning(f"send_welcome_notification: customer {customer_id} no longer exists")
         return
 
-    lines = [f"Welcome to our network, {customer.first_name or customer.username}!"]
-    if plain_password:
-        lines.append(f"Your login: {customer.username} / {plain_password}")
-    lines.append("Contact us anytime if you need help getting connected.")
-    message = ' '.join(lines)
+    login = f"Your login: {customer.username} / {plain_password}" if plain_password else ''
+    message = render('welcome', {'login_details': login, 'password': plain_password or ''}, customer=customer)
+    # An empty {login_details} leaves a double space mid-sentence; squeeze
+    # runs of spaces only, so line breaks an admin typed are kept.
+    message = re.sub(r' {2,}', ' ', message).strip()
 
-    sent_any = False
-    if customer.telegram_chat_id:
-        result = send_and_log(
-            channel='telegram', recipient=customer.telegram_chat_id, message=message,
-            event_type='welcome', customer=customer,
-        )
-        sent_any = sent_any or result['success']
-    if customer.phone_number:
-        result = send_and_log(
-            channel='sms', recipient=customer.phone_number, message=message,
-            event_type='welcome', customer=customer,
-        )
-        sent_any = sent_any or result['success']
-        if NotificationSettings.load().whatsapp_enabled:
-            result = send_and_log(
-                channel='whatsapp', recipient=customer.phone_number, message=message,
-                event_type='welcome', customer=customer,
-            )
-            sent_any = sent_any or result['success']
-
+    sent_any = send_with_fallback(customer, message, 'welcome', cfg.welcome_channel_list(),
+                                  cfg.welcome_sms_fallback)
     if not sent_any:
         logger.info(f"send_welcome_notification: no channel reached customer {customer_id} (no phone/chat id, or all failed)")
+
+
+def customer_portal_url():
+    """Where customers sign in: CUSTOMER_PORTAL_URL, else the site of
+    CAPTIVE_PORTAL_URL (the captive portal is a page of the same app, e.g.
+    https://portal.example.com/portal -> https://portal.example.com/login)."""
+    from urllib.parse import urlparse
+    from django.conf import settings
+
+    explicit = (getattr(settings, 'CUSTOMER_PORTAL_URL', '') or '').strip()
+    if explicit:
+        return explicit
+    parsed = urlparse(getattr(settings, 'CAPTIVE_PORTAL_URL', '') or '')
+    return f"{parsed.scheme}://{parsed.netloc}/login" if parsed.scheme and parsed.netloc else ''
+
+
+def login_details_text(customer, password, portal_url):
+    """The credentials part of the login-details message."""
+    parts = []
+    portal = f"Customer portal: {portal_url} " if portal_url else 'Customer portal '
+    parts.append(f"{portal}(pay, renew and check usage) - username: {customer.username}, password: {password}.")
+    if customer.pppoe_username:
+        parts.append(f"PPPoE login for your router - username: {customer.pppoe_username}, "
+                     f"password: {customer.pppoe_password or password}.")
+    if customer.hotspot_username:
+        parts.append(f"Hotspot login - username: {customer.hotspot_username}, "
+                     f"password: {customer.hotspot_password or password}.")
+    if customer.static_ip_address:
+        parts.append(f"Your fixed IP address: {customer.static_ip_address}.")
+    return ' '.join(parts)
+
+
+@shared_task
+def send_login_details(customer_id, plain_password):
+    """
+    Login details for a customer a staff member just registered
+    (ManualSubscriptionView): the portal address and login, and the PPPoE
+    (or hotspot) login to put in their router.
+
+    Unlike the generic welcome, this goes to the customer's phone AND their
+    email when they have one, whatever the welcome channels are set to: the
+    point is that the customer leaves with the details in writing, and staff
+    no longer have to copy them by hand. The phone channel is the welcome
+    setting's (SMS / WhatsApp), with SMS added if neither is chosen and used
+    as the fallback if WhatsApp fails. It is sent even when the automatic
+    welcome is switched off -- staff asked for it on the form. Wording is
+    the 'login_details' message template.
+    """
+    import re
+    from apps.customers.models import Customer
+    from apps.notifications.templates import render
+
+    customer = Customer.objects.filter(id=customer_id).first()
+    if not customer:
+        logger.warning(f"send_login_details: customer {customer_id} no longer exists")
+        return False
+
+    cfg = NotificationSettings.load()
+    channels = [c for c in cfg.welcome_channel_list() if c != 'telegram' or customer.telegram_chat_id]
+    if not {'sms', 'whatsapp'} & set(channels):
+        channels.insert(0, 'sms')
+    if 'email' not in channels:
+        channels.append('email')
+
+    portal_url = customer_portal_url()
+    message = render('login_details', {
+        'login_details': login_details_text(customer, plain_password, portal_url),
+        'portal_url': portal_url, 'password': plain_password,
+        'pppoe_username': customer.pppoe_username or '',
+    }, customer=customer)
+    message = re.sub(r' {2,}', ' ', message).strip()
+
+    delivered = False
+    for channel in channels:
+        recipient = {'email': customer.email, 'telegram': customer.telegram_chat_id}.get(channel, customer.phone_number)
+        if not recipient:
+            continue
+        result = send_and_log(channel=channel, recipient=recipient, message=message, event_type='welcome',
+                              customer=customer)
+        delivered = delivered or result['success']
+        # A phone channel that failed (WhatsApp sidecar down) falls back to SMS.
+        if channel == 'whatsapp' and not result['success'] and 'sms' not in channels:
+            delivered = send_and_log(channel='sms', recipient=customer.phone_number, message=message,
+                                     event_type='welcome', customer=customer)['success'] or delivered
+    if not delivered:
+        logger.warning(f"send_login_details: nothing reached {customer.username}")
+    return delivered
 
 
 @shared_task
@@ -396,6 +476,29 @@ def send_payment_failed_notification(customer_id, plan_id, reason):
             channel='telegram', recipient=customer.telegram_chat_id, message=message,
             event_type='payment_failed', customer=customer,
         )
+
+
+@shared_task
+def send_auto_renew_notice(customer_id, subscription_id):
+    """Tells a subscriber their plan was renewed from their balance at
+    expiry (apps.billing.services.auto_renew_from_balance). Same channels
+    and on/off settings as payment confirmations."""
+    from apps.billing.models import Subscription
+    from apps.customers.models import Customer
+    from apps.notifications.templates import render
+
+    customer = Customer.objects.filter(id=customer_id).first()
+    subscription = Subscription.objects.filter(id=subscription_id).select_related('plan').first()
+    if not customer or not subscription:
+        return
+    if not NotificationSettings.load().confirmations_enabled_for(customer.service_type):
+        return
+    message = render('auto_renewed', {
+        'plan': subscription.plan.name, 'amount': subscription.plan.price,
+        'expiry': timezone.localtime(subscription.expiry_date).strftime('%d %b %Y %H:%M'),
+        'balance': customer.account_balance,
+    }, customer)
+    send_confirmation(customer, message, 'auto_renewed', subscription)
 
 
 @shared_task

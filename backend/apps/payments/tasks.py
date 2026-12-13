@@ -31,7 +31,7 @@ def cleanup_pending_payments():
 
     # A till payment held back as 'awaiting_stk' for one of these requests
     # never got its STK callback -- the money arrived via C2B all the same,
-    # so apply it now the normal C2B way (plan by amount, else balance).
+    # so apply it now for the plan that prompt was for (else balance).
     from apps.payments.models import C2BPayment
     from apps.payments.services.payment_processor import payment_processor
     for request in timed_out:
@@ -39,7 +39,7 @@ def cleanup_pending_payments():
             status='awaiting_stk', matched_customer=request.customer, amount=request.amount,
         ):
             try:
-                payment_processor.apply_c2b_payment(c2b, request.customer)
+                payment_processor.apply_c2b_payment(c2b, request.customer, payment_request=request)
             except Exception as e:
                 logger.error(f"Could not apply awaiting C2B payment {c2b.transaction_id}: {e}")
 

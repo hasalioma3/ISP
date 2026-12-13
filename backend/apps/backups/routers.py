@@ -49,24 +49,27 @@ def _items(res, **query):
     return [item for item in res.get(**query) if item.get('id')]
 
 
-def _find_file(files_res, suffix):
-    for f in _items(files_res):
-        name = f.get('name') or ''
-        if name.endswith(suffix):
-            return name, int(f.get('size') or 0)
+def _find_file(api, suffix):
+    # Names and sizes only: a full /file print carries small files' contents
+    # and a hotspot image in there broke the whole read (see
+    # MikroTikService._list_files).
+    from apps.network.services.mikrotik_service import list_router_files
+    for f in list_router_files(api, extra=('size',)):
+        if f['name'].endswith(suffix):
+            return f['name'], int(f.get('size') or 0)
     return None, 0
 
 
-def _wait_for(files_res, suffix, timeout=25):
+def _wait_for(api, suffix, timeout=25):
     deadline = time.time() + timeout
     last = -1
     while time.time() < deadline:
-        name, size = _find_file(files_res, suffix)
+        name, size = _find_file(api, suffix)
         if name and size and size == last:
             return name
         last = size if name else -1
         time.sleep(1.5)
-    name, _ = _find_file(files_res, suffix)
+    name, _ = _find_file(api, suffix)
     return name
 
 
@@ -117,8 +120,8 @@ def backup_router(router):
             api.get_resource('/system/backup').call('save', {'name': BACKUP_NAME, 'dont-encrypt': 'yes'})
         except Exception as e:
             out['warnings'].append(f'binary backup did not save: {e}')
-        rsc = _wait_for(files_res, f'{EXPORT_NAME}.rsc')
-        bkp = _wait_for(files_res, f'{BACKUP_NAME}.backup', timeout=10)
+        rsc = _wait_for(api, f'{EXPORT_NAME}.rsc')
+        bkp = _wait_for(api, f'{BACKUP_NAME}.backup', timeout=10)
         try:
             for s in _items(scripts, name=EXPORT_NAME):
                 scripts.remove(id=s['id'])

@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-ISP billing and network-automation system for a Kenyan ISP. Customers pay through M-Pesa (STK Push or C2B paybill/till), and the system turns their service on or off on MikroTik routers (PPPoE, Hotspot, Static IP). It also handles vouchers, FUP and data caps, and SMS/WhatsApp/Telegram notifications. (TR-069/GenieACS CPE management was removed in 2026-11 to keep the Pi light; it's in git history if needed.)
+ISP billing and network-automation system for a Kenyan ISP. Customers pay through M-Pesa (STK Push or C2B paybill/till), and the system turns their service on or off on MikroTik routers (PPPoE, Hotspot, Static IP). It also handles vouchers, FUP and data caps, and SMS/WhatsApp/Telegram notifications. Customer routers are managed over TR-069 through GenieACS (see `tr069` below).
 
 ## Layout
 
@@ -8,6 +8,7 @@ ISP billing and network-automation system for a Kenyan ISP. Customers pay throug
 - `frontend/` is React 18 + Vite + TypeScript + Tailwind, with Radix UI, TanStack Query, Zustand and axios. The `@` alias points to `src/`. The UI follows the "Savanna" design in `design/HANDOFF.md` (renders in `design/renders/`): tokens live in `src/index.css` (shadcn HSL vars plus `--sv-*`) and `tailwind.config.js` (`sunset`, `ok`/`warn`/`bad`, `chip`, `mpesa`, `band`, ...); reusable pieces are in `src/components/savanna/` (Recharts wrappers in `savanna/charts.tsx`, kept out of the barrel so the captive portal never imports them). Pages put their title in the green header band with `<ShellHeader>`. Fonts are self-hosted via `@fontsource`; never load fonts, CSS or scripts from a CDN. Every page except `/portal` is lazy-loaded in `App.tsx`.
 - `nginx/default.conf` is baked into the frontend image. It serves the SPA and proxies `/api/`, `/django-admin/`, `/static/` and `/media/` to the backend.
 - `whatsapp-service/` is a Node Baileys sidecar. It is internal only and reached at `http://whatsapp_service:3000`. It is send-only (history sync, presence and link previews are off) and reconnects with exponential backoff; it's built with `npm ci`, so change Baileys by updating `package-lock.json`.
+- `loadtest-agent/` is the load-test agent (stdlib Python, runs as root on a separate Linux machine cabled to a router's hotspot port). It plays N PPPoE/hotspot customers in network namespaces for the superadmin **Load Test** page (`network/services/loadtest.py`, `LoadTest` model, `run_load_test` task). Test plans/customers are named `loadtest-` (`LOADTEST_PREFIX`), are activated only on the router under test (`is_load_test_customer`), and are removed after every test.
 - Root shell scripts handle deploy and tenant provisioning (see below). `debug_mt.py`, `teststk2.py`, `add_walled_garden.py`, `backend/test_mk.py` and `backend/test_mpesa.py` are ad-hoc scripts, not a test suite.
 
 ## Backend apps (`backend/apps/`)
@@ -21,6 +22,7 @@ ISP billing and network-automation system for a Kenyan ISP. Customers pay throug
 | `notifications` | `/api/notifications/` | SMS (Africa's Talking), WhatsApp (sidecar or AT), Telegram. Credentials are stored **encrypted in the DB** (`NotificationSettings`, using `NOTIFICATIONS_ENCRYPTION_KEY`), not in env. |
 | `audit` | `/api/audit/` | Append-only `AuditLog` of every model create/update/delete (old/new values, secrets masked), sign-ins and staff requests, written by signals plus `AuditMiddleware`; superadmins only. High-volume telemetry models are excluded (`EXCLUDED_MODELS` in `audit/signals.py`); `QuerySet.update()`/`bulk_create()` aren't captured. Purged after `AUDIT_RETENTION_DAYS` (365). |
 | `backups` | `/api/backups/` | Scheduled/manual backups (DB, router `.rsc`/`.backup` via API+FTP, media, and env + WhatsApp login only when encrypted) to the `isp_backup_volume`, Google Drive (device-flow OAuth, `drive.file` scope, resumable upload) and/or a Synology NAS (`backups/nas.py`: by QuickConnect ID via File Station API with direct-then-relay resolution, or direct WebDAV). `restore_backup`, `backup_now`, `migration_check` commands; `./migrate_host.sh` moves hosts (see DEPLOY.md). Superadmins only. |
+| `tr069` | `/api/tr069/` | Customer routers (CPEs) over TR-069 via the GenieACS services in `docker-compose.yml` (`genieacs_mongo`, `genieacs_cwmp` on published port 7547, `genieacs_nbi` internal only at `ACS_NBI_URL` with no auth, `genieacs_fs` on 7567). `sync_cpe_devices` (every 5 min) mirrors devices into `CPEDevice` and links an unlinked device to the customer whose PPPoE login it dials with. `services/pppoe.py` `push_pppoe` writes the customer's PPPoE login to the device's internet WAN (TR-098 or TR-181). It runs on linking, from the CPE page, and is queued when `update_pppoe_credentials` changes a login. |
 | `analytics`, `accounting`, `inventory`, `sitesettings` | `/api/<name>/` (sitesettings is at `/api/settings/`) | Dashboards/reports, expenses, stock, and branding/site config. |
 
 ### How the pieces connect
@@ -37,8 +39,8 @@ ISP billing and network-automation system for a Kenyan ISP. Customers pay throug
   A `beat_init` hook forces the usage-poll interval into the DB row.
 - **MikroTik provisioning conventions** are set in `settings.py`:
   - ether1 is the WAN.
-  - ether2 and ether5 are reserved and never touched.
-  - ether3, ether4 and wlan1 (if it exists) are bridged into `hotspot_bridge`.
+  - ether2 is the management port and is never touched (`MIKROTIK_MANAGEMENT_PORTS`).
+  - Every other physical port the router has (ether3 and up, SFP, Wi-Fi) is bridged into `hotspot_bridge`, read from the router at provision time (`provision_bridge_ports`).
   - The "default" profiles are throttled to `1M/1M`.
 - REST defaults: JWT auth (SimpleJWT, Bearer), `IsAuthenticated` unless the view overrides it, `PageNumberPagination` with 20 per page. `TIME_ZONE` is `Africa/Nairobi`.
 

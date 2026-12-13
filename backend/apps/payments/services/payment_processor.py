@@ -111,6 +111,13 @@ class PaymentProcessor:
                 'error': str(e)
             }
     
+    @staticmethod
+    def _quote_of(payment_request):
+        """The (switch_from_plan_id, credit) an STK prompt was priced with, or None."""
+        if payment_request and payment_request.switch_from_plan_id and payment_request.switch_credit:
+            return (payment_request.switch_from_plan_id, payment_request.switch_credit)
+        return None
+
     def _process_successful_payment(self, payment_request, payment_callback):
         """
         Process successful payment: create transaction, update subscription, activate network
@@ -151,10 +158,16 @@ class PaymentProcessor:
         # one active subscription for this service_type (see
         # apps.billing.services -- never creates a second concurrently-
         # active row; a plan switch also prorates the old plan's unused
-        # value into balance). amount always equals plan.price for STK (the
-        # customer paid for this exact plan), so `applied` should always be
-        # True here -- handled defensively regardless.
-        subscription, switch_credited, applied = purchase_plan(customer, plan, Decimal(str(payment_callback.amount)))
+        # value into balance). For a switch the prompt was only the top-up
+        # (plan.price minus that credit, see start_stk_push); the quote it
+        # was priced with is passed so the few shillings the credit decayed
+        # while the customer approved the prompt don't leave it unapplied.
+        # `applied` should always be True here -- handled defensively.
+        from apps.billing.activation import deferrable_activation
+        # Paid: recorded even if a router is unreachable (retried in the background).
+        with deferrable_activation():
+            subscription, switch_credited, applied = purchase_plan(
+                customer, plan, Decimal(str(payment_callback.amount)), quote=self._quote_of(payment_request))
         if switch_credited:
             logger.info(f"Prorated KES {switch_credited} credited to {customer.username}'s balance from a plan switch")
         if not applied:
@@ -250,12 +263,10 @@ class PaymentProcessor:
         # via phone_hash when Safaricom sent a hash (the normal case now),
         # or the older trailing-digits match on the rare occasion a real
         # number still comes through.
-        customer = None
-        if msisdn:
-            if is_msisdn_hash(msisdn):
-                customer = Customer.objects.filter(phone_hash=msisdn.lower()).first()
-            else:
-                customer = Customer.objects.filter(phone_number__endswith=msisdn[-9:]).first()
+        # Either of the customer's numbers counts (primary first): many pay
+        # from a second phone, which staff link when assigning a payment.
+        from apps.payments.services.phone_hash import customers_for_msisdn
+        customer = customers_for_msisdn(msisdn).first() if msisdn else None
         if not customer and bill_ref_number:
             customer = Customer.objects.filter(username__iexact=bill_ref_number).first()
 
@@ -342,10 +353,14 @@ class PaymentProcessor:
                 return request
         return None
 
-    def apply_c2b_payment(self, payment, customer):
+    def apply_c2b_payment(self, payment, customer, payment_request=None):
         """
         Credit/activate a recorded C2B payment for `customer`: activate the
-        plan whose price matches the amount, else credit the balance. Also
+        plan whose price matches the amount, else credit the balance.
+        `payment_request` is the timed-out STK prompt this till payment
+        answered (cleanup_pending_payments): its plan is used instead of
+        matching by amount, because a switch prompt was only the top-up and
+        matches no plan's price. Also
         called by cleanup_pending_payments for an 'awaiting_stk' payment
         whose STK request timed out.
         """
@@ -374,7 +389,12 @@ class PaymentProcessor:
         # technician to configure the fixed IP first, and hotspot plans are
         # never auto-applied to a till payment (see above) -- a PPPoE
         # customer paying KES 5 must not land on a 5-shilling hotspot plan.
-        plan = BillingPlan.objects.filter(price=amount, is_active=True, service_type='pppoe').first()
+        quote = None
+        if payment_request and payment_request.plan.service_type == 'pppoe' and payment_request.plan.is_active:
+            plan = payment_request.plan
+            quote = self._quote_of(payment_request)
+        else:
+            plan = BillingPlan.objects.filter(price=amount, is_active=True, service_type='pppoe').first()
         if not plan:
             # Wallet model: no plan costs exactly this amount, but the
             # money still moved -- credit it to account_balance rather than
@@ -414,8 +434,11 @@ class PaymentProcessor:
         # (apps/billing/signals.py), which itself calls
         # network_automation.activate_customer and raises on failure -- same
         # as ManualSubscriptionView/topup, no separate activation call here.
+        from apps.billing.activation import deferrable_activation, deferred_note
         try:
-            with db_transaction.atomic():
+            # Paid: recorded even if a router is unreachable; it's switched
+            # on there by a background retry (apps.billing.activation).
+            with deferrable_activation() as deferred, db_transaction.atomic():
                 transaction = Transaction.objects.create(
                     customer=customer,
                     transaction_id=trans_id,
@@ -430,9 +453,10 @@ class PaymentProcessor:
 
                 # Wallet model: credit this payment to account_balance, then
                 # spend plan.price out of it (see purchase_plan). amount was
-                # matched to exactly plan.price above, so this always has
-                # enough to apply -- handled defensively regardless.
-                subscription, switch_credited, applied = purchase_plan(customer, plan, Decimal(str(amount)))
+                # matched to exactly plan.price above (or is the top-up its
+                # STK prompt quoted), so this should always have enough to
+                # apply -- handled defensively regardless.
+                subscription, switch_credited, applied = purchase_plan(customer, plan, Decimal(str(amount)), quote=quote)
                 if switch_credited:
                     logger.info(f"Prorated KES {switch_credited} credited to {customer.username}'s balance from a plan switch")
 
@@ -446,6 +470,8 @@ class PaymentProcessor:
                     customer.status = 'active'
                     customer.save()
                     payment.status = 'activated'
+                    if deferred:
+                        payment.notes = f"Activated {plan.name}.{deferred_note(deferred)}"[:500]
                     db_transaction.on_commit(
                         lambda: send_payment_confirmation_sms.delay(
                             customer.id, 'payment_confirmation', str(amount), subscription.id

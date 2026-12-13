@@ -32,7 +32,7 @@ def check_expired_subscriptions():
             subscription.save()
             
             # Suspend network access
-            result = network_automation.suspend_customer(subscription.customer)
+            result = network_automation.suspend_customer(subscription.customer, portal=True)
             
             if result['success']:
                 logger.info(f"Suspended customer: {subscription.customer.username}")
@@ -45,3 +45,24 @@ def check_expired_subscriptions():
     
     logger.info(f"Suspended {count} expired subscriptions")
     return count
+
+
+@shared_task(bind=True, max_retries=None)
+def retry_subscription_activation(self, subscription_id):
+    """
+    Push a paid subscription to the routers after a router couldn't be
+    reached when it was recorded (apps.billing.activation). Retried with a
+    growing wait (1, 2, 4 ... minutes, then every 30) while the subscription
+    is still active; it stops by itself once it expires or is replaced.
+    """
+    sub = Subscription.objects.select_related('customer', 'plan').filter(pk=subscription_id).first()
+    if not sub or sub.status != 'active' or sub.is_expired:
+        return 'not active any more'
+    try:
+        network_automation.activate_customer(sub.customer, sub.plan)
+    except Exception as e:
+        delay = min(60 * 2 ** self.request.retries, 1800)
+        logger.warning(f"{sub.customer.username}: activation still failing ({e}); next try in {delay}s")
+        raise self.retry(countdown=delay)
+    logger.info(f"{sub.customer.username}: {sub.plan.name} activated on the router after a deferred start")
+    return 'activated'

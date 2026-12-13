@@ -20,18 +20,31 @@ import {
 } from '../../components/savanna';
 import { AreaTrend, BarTrend, Donut, DONUT_COLORS } from '../../components/savanna/charts';
 
-type Range = '7D' | '30D' | '90D' | '12M';
-const RANGE_DAYS: Record<Exclude<Range, '12M'>, number> = { '7D': 7, '30D': 30, '90D': 90 };
+// Calendar periods, not running windows: this month (1st to today), last
+// month (whole), or the year so far by month.
+type Range = 'MONTH' | 'LAST' | '12M';
 
 /** YYYY-MM-DD for a date as seen in Nairobi (matches the API's TruncDate). */
 const eatDayKey = (d: Date) => new Intl.DateTimeFormat('en-CA', { timeZone: TIME_ZONE }).format(d);
 
-/** Daily series for the last `days` days with zero-filled gaps (the API only returns days with payments). */
-function fillDays(rows: { date: string; total: number }[] | undefined, days: number) {
+/** Nairobi month bounds as YYYY-MM-DD: this month (1st to today) or the whole of last month. */
+function monthBounds(which: 'MONTH' | 'LAST') {
+    const [y, m] = eatDayKey(new Date()).split('-').map(Number);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    if (which === 'MONTH') return { start: `${y}-${pad(m)}-01`, end: eatDayKey(new Date()) };
+    const ly = m === 1 ? y - 1 : y;
+    const lm = m === 1 ? 12 : m - 1;
+    const lastDay = new Date(Date.UTC(ly, lm, 0)).getUTCDate();
+    return { start: `${ly}-${pad(lm)}-01`, end: `${ly}-${pad(lm)}-${pad(lastDay)}` };
+}
+
+/** Daily series from start to end (inclusive) with zero-filled gaps (the API only returns days with payments). */
+function fillDays(rows: { date: string; total: number }[] | undefined, start: string, end: string) {
     const byDay = new Map((rows || []).map((r) => [r.date, Number(r.total) || 0]));
     const out: { date: string; total: number }[] = [];
-    for (let i = days - 1; i >= 0; i--) {
-        const key = eatDayKey(new Date(Date.now() - i * 86_400_000));
+    for (let t = Date.parse(`${start}T12:00:00Z`); ; t += 86_400_000) {
+        const key = new Date(t).toISOString().slice(0, 10);
+        if (key > end || out.length > 62) break;
         out.push({ date: key, total: byDay.get(key) ?? 0 });
     }
     return out;
@@ -41,33 +54,29 @@ export default function Dashboard() {
     const navigate = useNavigate();
     const user = useAuthStore((state) => state.user);
     const showIncome = user?.is_superuser || user?.role !== 'technician';
-    const [range, setRange] = useState<Range>('30D');
+    const [range, setRange] = useState<Range>('MONTH');
     const [expiringPage, setExpiringPage] = useState(1);
 
     const {
         sites, stats, isLoading: statsLoading, isError: statsError, error: statsErrorObj, refetchHealth, healthFetching,
     } = useSites();
 
-    // Collections chart: daily totals for 7/30/90 days (12M uses the
-    // year's monthly sales from the extra endpoint instead).
-    const days = range === '12M' ? 30 : RANGE_DAYS[range];
+    // Collections chart: daily totals for this month or last month (12M
+    // uses the year's monthly sales from the extra endpoint instead).
+    const thisMonth = monthBounds('MONTH');
+    const shown = monthBounds(range === 'LAST' ? 'LAST' : 'MONTH');
     const { data: incomeRows, isLoading: incomeLoading } = useQuery({
-        queryKey: ['admin-income', days],
-        queryFn: async () => {
-            const start = eatDayKey(new Date(Date.now() - (days - 1) * 86_400_000));
-            return (await analyticsAPI.getIncomeReport({ start_date: start })).data as { date: string; total: number }[];
-        },
+        queryKey: ['admin-income', shown.start, shown.end],
+        queryFn: async () => (await analyticsAPI.getIncomeReport({ start_date: shown.start, end_date: shown.end })).data as { date: string; total: number }[],
         enabled: showIncome,
     });
-    // The revenue KPI's sparkline is always the last 30 days.
-    const { data: income30 } = useQuery({
-        queryKey: ['admin-income', 30],
-        queryFn: async () => {
-            const start = eatDayKey(new Date(Date.now() - 29 * 86_400_000));
-            return (await analyticsAPI.getIncomeReport({ start_date: start })).data as { date: string; total: number }[];
-        },
+    // The revenue KPI's sparkline is always this month so far.
+    const { data: incomeMonth } = useQuery({
+        queryKey: ['admin-income', thisMonth.start, thisMonth.end],
+        queryFn: async () => (await analyticsAPI.getIncomeReport({ start_date: thisMonth.start, end_date: thisMonth.end })).data as { date: string; total: number }[],
         enabled: showIncome,
     });
+    const monthName = formatDateEAT(new Date(), { month: 'long' });
 
     const { data: usageChart, isLoading: usageChartLoading } = useQuery({
         queryKey: ['admin-usage-chart'],
@@ -106,6 +115,12 @@ export default function Dashboard() {
         queryKey: ['admin-recent-activity'],
         queryFn: async () => (await analyticsAPI.getRecentActivity()).data,
         refetchInterval: 30_000,
+    });
+
+    const { data: fup, isLoading: fupLoading } = useQuery({
+        queryKey: ['admin-fup-clients'],
+        queryFn: async () => (await analyticsAPI.getFupClients()).data as { count: number; results: FupClient[] },
+        refetchInterval: 60_000,
     });
 
     const routers: any[] = stats?.routers || [];
@@ -161,15 +176,17 @@ export default function Dashboard() {
     ].filter(Boolean).join(' · ');
 
     // KPI figures
-    const revenueChange = stats?.revenue_30d != null ? percentChange(stats.revenue_30d, stats.revenue_prev_30d) : null;
-    const revenueSpark = fillDays(income30, 30).map((d) => d.total);
+    // This month so far vs the same days of last month (equal lengths).
+    const revenueChange = stats?.monthly_revenue != null && stats?.revenue_prev_month_to_date != null
+        ? percentChange(Number(stats.monthly_revenue), stats.revenue_prev_month_to_date) : null;
+    const revenueSpark = fillDays(incomeMonth, thisMonth.start, thisMonth.end).map((d) => d.total);
     const regSpark = (extra?.monthly_registrations || [])
         .slice(0, new Date().getMonth() + 1)
         .reduce((acc: number[], m: any) => [...acc, (acc[acc.length - 1] ?? 0) + m.count], []);
 
     const chartData = range === '12M'
         ? (extra?.monthly_sales || []).slice(0, new Date().getMonth() + 1).map((m: any) => ({ date: m.month, total: Number(m.total) || 0 }))
-        : fillDays(incomeRows, days);
+        : fillDays(incomeRows, shown.start, shown.end);
 
     // Plan mix: share of this month's revenue by plan (sales roles), or
     // subscribers by service type for technicians (no income figures).
@@ -191,8 +208,8 @@ export default function Dashboard() {
                         {showIncome && (
                             <ExportMenu
                                 path="/analytics/income/"
-                                params={{ start_date: eatDayKey(new Date(Date.now() - 29 * 86_400_000)), end_date: eatDayKey(new Date()) }}
-                                filename={`revenue_30d_${eatDayKey(new Date())}`}
+                                params={{ start_date: thisMonth.start, end_date: thisMonth.end }}
+                                filename={`revenue_${thisMonth.start}_${thisMonth.end}`}
                                 className="h-[42px] border-white/25 bg-white/5 px-5 text-[14px] text-white hover:bg-white/10"
                             />
                         )}
@@ -208,13 +225,13 @@ export default function Dashboard() {
                 {showIncome ? (
                     <KpiCard
                         highlight
-                        label="Revenue · 30 days"
+                        label={`Revenue · ${monthName}`}
                         icon={CreditCard}
-                        value={formatCompact(stats?.revenue_30d)}
+                        value={formatCompact(stats?.monthly_revenue)}
                         unit="KES"
                         loading={statsLoading}
                         delta={revenueChange != null ? { value: `${Math.abs(revenueChange).toFixed(1)}%`, direction: revenueChange >= 0 ? 'up' : 'down' } : null}
-                        footnote={revenueChange != null ? 'vs prev. 30d' : 'no earlier 30 days to compare'}
+                        footnote={revenueChange != null ? 'vs same days last month' : 'nothing last month to compare'}
                         sparkline={revenueSpark}
                         onClick={() => navigate('/admin/reports')}
                     />
@@ -273,8 +290,8 @@ export default function Dashboard() {
                                     <SegmentedControl
                                         aria-label="Collections period"
                                         options={[
-                                            { value: '7D', label: '7D' }, { value: '30D', label: '30D' },
-                                            { value: '90D', label: '90D' }, { value: '12M', label: 'YTD' },
+                                            { value: 'MONTH', label: 'This month' }, { value: 'LAST', label: 'Last month' },
+                                            { value: '12M', label: 'YTD' },
                                         ] as { value: Range; label: string }[]}
                                         value={range}
                                         onChange={setRange}
@@ -284,8 +301,8 @@ export default function Dashboard() {
                             <div className="mb-4 flex flex-wrap gap-x-10 gap-y-3">
                                 {[
                                     { label: 'Today', value: formatKES(stats?.income_today) },
-                                    { label: 'STK success rate', value: stats?.stk_success_rate != null ? `${stats.stk_success_rate}%` : '—' },
-                                    { label: 'Avg. ticket (30d)', value: formatKES(stats?.avg_ticket_30d) },
+                                    { label: 'STK success (this month)', value: stats?.stk_success_rate != null ? `${stats.stk_success_rate}%` : '—' },
+                                    { label: 'Avg. ticket (this month)', value: formatKES(stats?.avg_ticket_month) },
                                 ].map((s) => (
                                     <div key={s.label}>
                                         <p className="text-[13px] text-muted-foreground">{s.label}</p>
@@ -427,6 +444,8 @@ export default function Dashboard() {
                 </Panel>
             </div>
 
+            <FupPanel data={fup} loading={fupLoading} onOpen={() => navigate('/admin/data-usage')} />
+
             {/* Operational detail (kept from the previous dashboard) */}
             {showIncome && (
                 <Panel>
@@ -554,6 +573,105 @@ export default function Dashboard() {
                 </Panel>
             )}
         </div>
+    );
+}
+
+type FupClient = {
+    subscription_id: number;
+    username: string;
+    name: string;
+    phone: string;
+    plan: string;
+    router: string;
+    period_start: string;
+    expires: string;
+    resets_at: string;
+    used_gb: number;
+    fup_limit_gb: number | null;
+    percent: number | null;
+    monthly_fup: boolean;
+    daily_fup: boolean;
+    today_gb: number | null;
+    daily_limit_gb: number | null;
+    throttled_to: string;
+    normal_speed: string;
+};
+
+/**
+ * PPPoE subscribers whose speed is cut by a FUP right now, with this
+ * billing period's data against the plan's FUP limit. The bar is capped at
+ * 100% wide; the figure beside it isn't, so heavy users still stand out.
+ */
+function FupPanel({ data, loading, onOpen }: {
+    data?: { count: number; results: FupClient[] };
+    loading: boolean;
+    onOpen: () => void;
+}) {
+    const rows = data?.results || [];
+    return (
+        <Panel>
+            <PanelHeader
+                title="FUP enforced"
+                subtitle="PPPoE subscribers on reduced speed · data this FUP period (monthly, or the plan if shorter) vs the plan's FUP limit"
+                action={
+                    <div className="flex items-center gap-3">
+                        {rows.length > 0 && <Chip>{rows.length} throttled</Chip>}
+                        <button onClick={onOpen} className="text-[13px] font-semibold text-primary">Data usage</button>
+                    </div>
+                }
+            />
+            <SimpleTable
+                loading={loading}
+                empty="No PPPoE subscriber is on FUP right now."
+                columns={['Subscriber', 'Plan', 'Used / FUP limit', 'Speed', 'Period']}
+                align={['left', 'left', 'left', 'left', 'left']}
+                rows={rows.map((r) => {
+                    const pct = r.percent ?? 0;
+                    return [
+                        <div>
+                            <p className="font-semibold text-foreground">{r.name}</p>
+                            <p className="text-[12px] text-faint">{[r.username !== r.name ? r.username : null, r.phone, r.router].filter(Boolean).join(' · ')}</p>
+                        </div>,
+                        <div>
+                            <p className="text-foreground">{r.plan}</p>
+                            <div className="mt-1 flex gap-1.5">
+                                {r.monthly_fup && <span className="rounded-full bg-bad-bg px-2 py-0.5 text-[11px] font-semibold text-bad">Period FUP</span>}
+                                {r.daily_fup && <span className="rounded-full bg-warn-bg px-2 py-0.5 text-[11px] font-semibold text-warn">Daily FUP</span>}
+                            </div>
+                        </div>,
+                        <div className="min-w-[200px]">
+                            <p className="text-foreground">
+                                <span className="font-semibold">{r.used_gb.toFixed(2)} GB</span>
+                                {r.fup_limit_gb != null && <> of {r.fup_limit_gb} GB <span className="text-faint">({pct}%)</span></>}
+                            </p>
+                            {r.fup_limit_gb != null && (
+                                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+                                    <div
+                                        className={`h-full rounded-full ${pct >= 100 ? 'bg-bad' : 'bg-warn'}`}
+                                        style={{ width: `${Math.min(pct, 100)}%` }}
+                                    />
+                                </div>
+                            )}
+                            {r.daily_fup && r.today_gb != null && (
+                                <p className="mt-1 text-[12px] text-faint">Today {r.today_gb.toFixed(2)} of {r.daily_limit_gb} GB daily limit</p>
+                            )}
+                        </div>,
+                        <div>
+                            <p className="font-semibold text-foreground">{r.throttled_to || '—'}</p>
+                            <p className="text-[12px] text-faint">normally {r.normal_speed}</p>
+                        </div>,
+                        <div>
+                            <p>{formatDateEAT(r.period_start, { day: 'numeric', month: 'short' })} – {formatDateEAT(r.resets_at, { day: 'numeric', month: 'short' })}</p>
+                            <p className="text-[12px] text-faint">
+                                {new Date(r.resets_at) < new Date(r.expires)
+                                    ? `resets then · plan ends ${formatDateEAT(r.expires, { day: 'numeric', month: 'short' })}`
+                                    : 'ends with the plan'}
+                            </p>
+                        </div>,
+                    ];
+                })}
+            />
+        </Panel>
     );
 }
 

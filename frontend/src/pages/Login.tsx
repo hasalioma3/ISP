@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { useNavigate, Link, useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { authAPI } from '../services/api';
 import { useAuthStore } from '../store/authStore';
 import toast from 'react-hot-toast';
@@ -39,7 +39,10 @@ export default function Login() {
 
             setAuth(customer, tokens.access, tokens.refresh);
             toast.success('Login successful!');
-            navigate('/dashboard');
+            // ?next= sends them back where they came from (e.g. the renewal
+            // portal). Only same-site paths: never an absolute URL.
+            const next = searchParams.get('next');
+            navigate(next && next.startsWith('/') && !next.startsWith('//') ? next : '/dashboard');
         } catch (error: any) {
             toast.error(error.response?.data?.error || 'Login failed');
         } finally {
@@ -94,11 +97,19 @@ export default function Login() {
                     </Button>
                 </form>
 
+                {/* No self-registration: accounts are set up by our staff, who
+                    send the login details to the customer's phone and email. */}
                 <p className="text-center text-muted-foreground mt-6 text-sm">
-                    Don't have an account?{' '}
-                    <Link to="/register" className="text-primary font-semibold hover:underline">
-                        Register
-                    </Link>
+                    Don't have an account? Contact us to get connected
+                    {siteSettings?.support_phone ? (
+                        <>
+                            {' '}on{' '}
+                            <a href={`tel:${siteSettings.support_phone}`} className="text-primary font-semibold hover:underline">
+                                {siteSettings.support_phone}
+                            </a>
+                        </>
+                    ) : null}
+                    .
                 </p>
             </Card>
         </div>

@@ -5,12 +5,14 @@ import { BarTrend } from '../../components/savanna/charts';
 import { Panel, PanelHeader, Skeleton, formatCompact, formatDateEAT, formatKES } from '../../components/savanna';
 import DayBreakdown from '../../components/DayBreakdown';
 import ExportMenu from '../../components/ExportMenu';
-import { Calendar, Search } from 'lucide-react';
-import { addDays, format, subDays } from 'date-fns';
+import { Search } from 'lucide-react';
+import { addDays, format } from 'date-fns';
+import PeriodPicker, { thisMonth, type Period } from '../../components/PeriodPicker';
 
 export default function Reports() {
-    const [startDate, setStartDate] = useState(format(subDays(new Date(), 30), 'yyyy-MM-dd'));
-    const [endDate, setEndDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+    // The current calendar month by default; any period can be picked.
+    const [period, setPeriod] = useState<Period>(thisMonth);
+    const { start: startDate, end: endDate } = period;
     const [voucherSearchInput, setVoucherSearchInput] = useState('');
     const [voucherSearch, setVoucherSearch] = useState('');
     const [voucherPage, setVoucherPage] = useState(1);
@@ -72,22 +74,8 @@ export default function Reports() {
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-4">
                 <h1 className="text-2xl font-bold">Reports</h1>
                 <div className="flex flex-wrap gap-2">
-                    <div className="flex items-center gap-2 bg-card px-3 py-2 rounded-lg border shadow-sm flex-wrap">
-                        <Calendar className="h-4 w-4 text-muted-foreground" />
-                        <input
-                            type="date"
-                            value={startDate}
-                            onChange={(e) => { setStartDate(e.target.value); setVoucherPage(1); setRevenueDay(null); setUsageDay(null); }}
-                            className="text-sm border-none focus:ring-0 p-0 text-muted-foreground"
-                        />
-                        <span className="text-muted-foreground">-</span>
-                        <input
-                            type="date"
-                            value={endDate}
-                            onChange={(e) => { setEndDate(e.target.value); setVoucherPage(1); setRevenueDay(null); setUsageDay(null); }}
-                            className="text-sm border-none focus:ring-0 p-0 text-muted-foreground"
-                        />
-                    </div>
+                    <PeriodPicker value={period}
+                        onChange={(p) => { setPeriod(p); setVoucherPage(1); setRevenueDay(null); setUsageDay(null); }} />
 
                 </div>
             </div>

@@ -40,6 +40,23 @@ class Expense(models.Model):
         upload_to='accounting/expenses/%Y/%m/', blank=True, null=True,
         validators=[FileExtensionValidator(ATTACHMENT_EXTENSIONS)]
     )
+    # Charged to a customer's account: equipment (or an installation cost)
+    # the customer pays for together with their plan in one payment -- e.g.
+    # KES 5,000 for a router plus a month. The payment lands in their
+    # balance; charging this expense takes `charged_amount` (what the
+    # customer pays, which can differ from what the router cost us) back
+    # out of it, recorded as a 'balance' Transaction so it shows in their
+    # history without counting as revenue a second time. See
+    # apps.accounting.services.charge_expense_to_customer.
+    charged_customer = models.ForeignKey(
+        Customer, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='charged_expenses'
+    )
+    charged_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    charge_transaction = models.OneToOneField(
+        'billing.Transaction', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='charged_expense'
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

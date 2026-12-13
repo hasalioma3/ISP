@@ -42,6 +42,11 @@ class Customer(AbstractUser):
     # minimization rollout, complete since 2026-03-24), so this is how C2B
     # payments get matched back to a customer. Kept in sync in save().
     phone_hash = models.CharField(max_length=64, blank=True, db_index=True)
+    # A second number the customer pays from (a spouse's or work phone):
+    # C2B payments from either number match this customer. Messages still go
+    # to the primary phone_number only. Its hash is kept in sync in save().
+    secondary_phone_number = models.CharField(max_length=15, blank=True, default='')
+    secondary_phone_hash = models.CharField(max_length=64, blank=True, db_index=True)
     id_number = models.CharField(max_length=20, blank=True, null=True)
     address = models.TextField(blank=True)
     # Set via the Telegram bot webhook when the customer sends /start
@@ -105,6 +110,9 @@ class Customer(AbstractUser):
         if self.phone_number:
             self.phone_number = fix_bare_phone(self.phone_number)
         self.phone_hash = hash_phone(self.phone_number) if self.phone_number else ''
+        if self.secondary_phone_number:
+            self.secondary_phone_number = fix_bare_phone(self.secondary_phone_number)
+        self.secondary_phone_hash = hash_phone(self.secondary_phone_number) if self.secondary_phone_number else ''
         super().save(*args, **kwargs)
         self._detach_mac_from_stale_customers()
 

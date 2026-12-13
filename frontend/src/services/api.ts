@@ -50,9 +50,33 @@ api.interceptors.response.use(
     }
 );
 
+/**
+ * The renewal portal's calls, made either with a renewal pass (from the
+ * router's /renew?t= link: renew and pay only, never stored as a login and
+ * never sent to the login page on a 401/403) or, for a customer who is
+ * properly signed in, through the normal client.
+ */
+export function renewClient(pass?: string) {
+    const c = pass
+        ? axios.create({ baseURL: API_BASE_URL, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pass}` } })
+        : api;
+    return {
+        summary: () => c.get('/billing/renew/summary/'),
+        plans: () => c.get('/billing/plans/'),
+        quote: (planId: number, useBalance: boolean) =>
+            c.get('/billing/purchase-quote/', { params: { plan_id: planId, ...(useBalance ? { use_balance: 1 } : {}) } }),
+        payFromBalance: (planId: number) => c.post('/billing/purchase-with-balance/', { plan_id: planId }),
+        initiatePayment: (data: { plan_id: number; phone_number: string; use_balance?: boolean }) =>
+            c.post('/payments/initiate/', data),
+        paymentStatus: (id: number) => c.get(`/payments/status/${id}/`),
+        loyalty: () => c.get('/loyalty/me/'),
+        redeemPoints: (points: number) => c.post('/loyalty/me/', { points }),
+    };
+}
+export type RenewClient = ReturnType<typeof renewClient>;
+
 // Auth API
 export const authAPI = {
-    register: (data: any) => api.post('/customers/register/', data),
     login: (data: any) => api.post('/customers/login/', data),
     getProfile: () => api.get('/customers/profile/'),
     updateProfile: (data: any) => api.put('/customers/profile/update/', data),
@@ -68,6 +92,13 @@ export const billingAPI = {
     deletePlan: (id: number) => api.delete(`/billing/plans/${id}/`),
     getCurrentSubscription: () => api.get('/billing/subscriptions/current/'),
     purchaseWithBalance: (planId: number) => api.post('/billing/purchase-with-balance/', { plan_id: planId }),
+    // Full price, or only the top-up when switching from another active plan.
+    // useBalance nets the account balance (e.g. redeemed loyalty points) off the amount due.
+    purchaseQuote: (planId: number, useBalance = false) =>
+        api.get('/billing/purchase-quote/', { params: { plan_id: planId, ...(useBalance ? { use_balance: 1 } : {}) } }),
+    // Renewal portal: trade the router's /renew?t= token for a renew-and-pay-only pass.
+    // Plain axios: a stale link must not trip the 401 -> /login redirect.
+    renewSession: (token: string) => axios.post(`${API_BASE_URL}/billing/renew/session/`, { token }),
     getSubscriptions: () => api.get('/billing/subscriptions/'),
     getTransactions: () => api.get('/billing/transactions/'),
     getUsage: () => api.get('/billing/usage/'),
@@ -94,13 +125,19 @@ export const networkAPI = {
 
 // Payment API
 export const paymentAPI = {
-    initiatePayment: (data: { plan_id: number; phone_number: string; mac_address?: string }) =>
+    initiatePayment: (data: { plan_id: number; phone_number: string; mac_address?: string; use_balance?: boolean }) =>
         api.post('/payments/initiate/', data),
     getPaymentStatus: (paymentRequestId: number) =>
         api.get(`/payments/status/${paymentRequestId}/`),
     getPaymentRequests: () => api.get('/payments/requests/'),
     reactivateSession: (mpesaCode: string, macAddress?: string) =>
         api.post('/payments/reactivate/', { mpesa_code: mpesaCode, mac_address: macAddress }),
+};
+
+// Hotspot free trial, from the captive portal (public).
+export const freeTrialAPI = {
+    get: () => api.get('/billing/free-trial/'),
+    claim: (mac: string, phoneNumber: string) => api.post('/billing/free-trial/', { mac, phone_number: phoneNumber }),
 };
 
 // Voucher API
@@ -133,6 +170,22 @@ export const backupAPI = {
     // Takes the unsaved form values so the NAS can be tested before saving.
     testNas: (data: Record<string, unknown>) => api.post('/backups/nas/test/', data, { timeout: 120000 }),
     migrationCheck: () => api.get('/backups/migration-check/', { timeout: 120000 }),
+    // Restore: upload an archive (or pick one on the server), then poll the job by its token.
+    restoreGuide: () => api.get('/backups/restore-guide/', { params: { format: 'json' } }),
+    downloadRestoreGuide: () => api.get('/backups/restore-guide/', { responseType: 'blob' }),
+    restoreUpload: (file: File, passphrase: string, confirm: string, onProgress?: (pct: number) => void) => {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('passphrase', passphrase);
+        fd.append('confirm', confirm);
+        return api.post('/backups/restore/', fd, {
+            headers: { 'Content-Type': 'multipart/form-data' }, timeout: 0,
+            onUploadProgress: (e) => onProgress?.(e.total ? Math.round((e.loaded / e.total) * 100) : 0),
+        });
+    },
+    restoreExisting: (id: number, passphrase: string, confirm: string) => api.post(`/backups/${id}/restore/`, { passphrase, confirm }),
+    restoreStatus: (token: string) => api.get(`/backups/restore/${token}/`),
+    removeRestoreExtracted: (token: string) => api.delete(`/backups/restore/${token}/extracted/`),
 };
 
 // Audit log (superadmins only)
@@ -184,6 +237,14 @@ export const analyticsAPI = {
     getExpiringToday: (page: number, pageSize?: number) =>
         api.get('/analytics/expiring-today/', { params: { page, page_size: pageSize } }),
     getRecentActivity: () => api.get('/analytics/recent-activity/'),
+    // PPPoE subscribers currently throttled by a FUP (admin, sales, technician).
+    getFupClients: () => api.get('/analytics/fup-clients/'),
+    // Per hotspot spot: usage, sales and vouchers for a date range (admin, sales).
+    getHotspotLocations: (params: { start_date: string; end_date: string }) =>
+        api.get('/analytics/hotspot-locations/', { params }),
+    // Devices at one site now, with what their owners bought, used and paid.
+    getHotspotSiteDevices: (params: { spot: string; start_date: string }) =>
+        api.get('/analytics/hotspot-locations/devices/', { params }),
     getRecentPayments: (page: number, pageSize?: number, range?: { start_date?: string; end_date?: string }) =>
         api.get('/analytics/recent-payments/', { params: { page, page_size: pageSize, ...range } }),
     getRouterBandwidthTrend: (params: { router: number; period?: string; date?: string }) =>
@@ -197,6 +258,55 @@ export const analyticsAPI = {
 };
 
 // Admin Management API
+// Router load tests (superadmin; see backend services/loadtest.py).
+export const loadTestAPI = {
+    list: () => api.get('/network/load-tests/'),
+    get: (id: number) => api.get(`/network/load-tests/${id}/`),
+    start: (data: Record<string, unknown>) => api.post('/network/load-tests/', data),
+    stop: (id: number) => api.post(`/network/load-tests/${id}/stop/`),
+    agent: () => api.get('/network/load-tests/agent/'),
+    agentSettings: () => api.get('/network/load-tests/agent-settings/'),
+    saveAgentSettings: (data: { url: string; token?: string }) => api.put('/network/load-tests/agent-settings/', data),
+    cleanup: () => api.post('/network/load-tests/cleanup/'),
+};
+
+// Naming hotspot spots (router + hotspot server).
+export const hotspotLocationsAPI = {
+    list: () => api.get('/network/hotspot-locations/'),
+    servers: () => api.get('/network/hotspot-locations/servers/'),
+    create: (data: { router: number; hotspot_server: string; name: string; notes?: string }) =>
+        api.post('/network/hotspot-locations/', data),
+    update: (id: number, data: { name?: string; notes?: string; hotspot_server?: string }) =>
+        api.patch(`/network/hotspot-locations/${id}/`, data),
+    remove: (id: number) => api.delete(`/network/hotspot-locations/${id}/`),
+};
+
+// TR-069 customer routers (GenieACS).
+export const cpeDeviceAPI = {
+    getDevices: (params?: { brand?: string; is_online?: boolean; unlinked?: boolean; search?: string; page?: number; page_size?: number }) =>
+        api.get('/tr069/devices/', { params }),
+    getDevice: (id: number) => api.get(`/tr069/devices/${id}/`),
+    acsInfo: () => api.get('/tr069/devices/acs_info/'),
+    updateDevice: (id: number, data: any) => api.patch(`/tr069/devices/${id}/`, data),
+    deleteDevice: (id: number) => api.delete(`/tr069/devices/${id}/`),
+    linkCustomer: (id: number, customerId: number) => api.post(`/tr069/devices/${id}/link_customer/`, { customer_id: customerId }),
+    unlinkCustomer: (id: number) => api.post(`/tr069/devices/${id}/unlink_customer/`),
+    pushPppoe: (id: number) => api.post(`/tr069/devices/${id}/push_pppoe/`),
+    reboot: (id: number) => api.post(`/tr069/devices/${id}/reboot/`),
+    factoryReset: (id: number) => api.post(`/tr069/devices/${id}/factory_reset/`),
+    setWifi: (id: number, data: { ssid: string; password: string }) => api.post(`/tr069/devices/${id}/set_wifi/`, data),
+    getDiagnostics: (id: number) => api.get(`/tr069/devices/${id}/diagnostics/`),
+};
+
+// Access points broadcasting the hotspot, polled for connected devices.
+export const accessPointsAPI = {
+    list: () => api.get('/network/access-points/'),
+    create: (data: Record<string, unknown>) => api.post('/network/access-points/', data),
+    update: (id: number, data: Record<string, unknown>) => api.patch(`/network/access-points/${id}/`, data),
+    remove: (id: number) => api.delete(`/network/access-points/${id}/`),
+    test: (id: number) => api.post(`/network/access-points/${id}/test/`),
+};
+
 export const adminAPI = {
     // Subscribers
     getSubscribers: (params?: { search?: string; service_type?: string; status?: string; expiring?: string; plan?: string; ordering?: string; sort?: string; router?: string; is_new?: string; page?: number; page_size?: number }) =>
@@ -205,6 +315,12 @@ export const adminAPI = {
     getSubscriberSummary: (params?: { search?: string; service_type?: string; plan?: string; router?: string }) =>
         api.get('/customers/subscribers/summary/', { params }),
     bulkStkReminder: (ids: number[]) => api.post('/customers/subscribers/bulk-stk-reminder/', { ids }),
+    // Add days to PPPoE customers' end dates (downtime compensation): ticked ids, or all.
+    compensate: (data: { days: number; customer_ids?: number[]; all?: boolean; notify: boolean; reason?: string }) =>
+        api.post('/customers/subscribers/compensate/', data),
+    getFreeTrialSettings: () => api.get('/billing/free-trial/settings/'),
+    updateFreeTrialSettings: (data: { enabled?: boolean; minutes?: number; every_days?: number; plan?: number | null }) =>
+        api.patch('/billing/free-trial/settings/', data),
     // Message subscribers on one or more channels: their payment reminder, or
     // `message` (with {first_name} etc.); preview=true returns the text without sending.
     bulkMessage: (ids: number[], channels: string[], opts: { message?: string; preview?: boolean } = {}) =>
@@ -248,7 +364,12 @@ export const adminAPI = {
     disableWanAccess: (id: number) => api.post(`/network/routers/${id}/disable_wan_access/`),
     enableMgmtVlan: (id: number) => api.post(`/network/routers/${id}/enable_mgmt_vlan/`),
     disableMgmtVlan: (id: number) => api.post(`/network/routers/${id}/disable_mgmt_vlan/`),
+    enableRenewalPortal: (id: number) => api.post(`/network/routers/${id}/enable_renewal_portal/`),
+    disableRenewalPortal: (id: number) => api.post(`/network/routers/${id}/disable_renewal_portal/`),
     restartRouter: (id: number) => api.post(`/network/routers/${id}/restart/`),
+    // Superadmin: reset keeping users and portal access, DHCP internet, a fresh management network; wipes the hotspot files.
+    factoryResetRouter: (id: number, confirm: string, managementSubnet: string) =>
+        api.post(`/network/routers/${id}/factory_reset/`, { confirm, management_subnet: managementSubnet }),
     getMaintenanceSchedule: (id: number) => api.get(`/network/routers/${id}/maintenance_schedule/`),
     setMaintenanceSchedule: (id: number, data: any) => api.post(`/network/routers/${id}/maintenance_schedule/`, data),
     getRouterHealth: (routerId?: number) => api.get('/network/routers/health/', { params: routerId ? { router: routerId } : undefined }),
@@ -265,8 +386,12 @@ export const adminAPI = {
 
     // Payments
     // Assign an open till payment; with planId the money activates that plan.
-    assignC2BPayment: (paymentId: number, customerId: number, planId?: number) =>
-        api.post(`/payments/c2b/${paymentId}/assign/`, { customer_id: customerId, plan_id: planId }),
+    assignC2BPayment: (paymentId: number, customerId: number, planId?: number,
+                       link?: { phone: string; slot: 'primary' | 'secondary' }) =>
+        api.post(`/payments/c2b/${paymentId}/assign/`, {
+            customer_id: customerId, plan_id: planId,
+            ...(link?.phone ? { link_phone: link.phone, phone_slot: link.slot } : {}),
+        }),
 };
 
 // Site Settings (branding: company name + logo)
@@ -294,6 +419,9 @@ export const accountingAPI = {
             ? api.patch(`/accounting/expenses/${id}/`, toFormData(data, file), { headers: { 'Content-Type': 'multipart/form-data' } })
             : api.patch(`/accounting/expenses/${id}/`, data),
     deleteExpense: (id: number) => api.delete(`/accounting/expenses/${id}/`),
+    // Charge an expense (e.g. a router sold with the plan) to a customer's account -- taken from their balance.
+    chargeExpense: (id: number, data: { customer_id: number; amount?: string }) => api.post(`/accounting/expenses/${id}/charge/`, data),
+    unchargeExpense: (id: number) => api.post(`/accounting/expenses/${id}/uncharge/`),
 
     getOtherIncome: (params?: { search?: string; category?: string; ordering?: string; page?: number; page_size?: number }) =>
         api.get('/accounting/other-income/', { params }),

@@ -189,11 +189,35 @@ def daily_report(day):
         ('Expiring in the next 24h', Subscription.objects.filter(
             status='active', expiry_date__gt=now, expiry_date__lte=now + timedelta(days=1)).count()),
     ]
+    # Customers with money sitting in their account -- overpayments, C2B
+    # amounts that matched no plan, switch credit, loyalty redemptions. It's
+    # money already received but not yet earned, so it's what the business
+    # owes in service (or refunds). A snapshot when the report is built, not
+    # as of the report day's close: balances have no history to replay.
+    with_balance = Customer.objects.filter(is_staff=False, account_balance__gt=0)
+    held = with_balance.aggregate(n=Count('id'), amount=Sum('account_balance'))
+    service = dict(Customer._meta.get_field('service_type').choices or [])
+    balance_rows = [
+        [c.get_full_name() or c.username, c.username, c.phone_number or '—',
+         service.get(c.service_type, c.service_type or '—'), c.status or '—', f"KES {float(c.account_balance):,.2f}"]
+        for c in with_balance.order_by('-account_balance', 'username')[:BALANCE_ROWS_LIMIT]
+    ]
+    if held['n'] > BALANCE_ROWS_LIMIT:
+        rest = held['n'] - BALANCE_ROWS_LIMIT
+        balance_rows.append([f'… and {rest} more (smaller balances)', '', '', '', '', ''])
+    summary.append(('Customer balances held', f"{held['n']} customers (KES {float(held['amount'] or 0):,.2f})"))
+
     sections = [
         ('Sales by plan', ['Plan', 'Payments', 'Amount'], by_plan),
         ('By payment method', ['Method', 'Payments', 'Amount'], by_method),
+        ('Customers with a positive balance', ['Customer', 'Username', 'Phone', 'Service', 'Status', 'Balance'], balance_rows),
     ]
     return summary, sections
+
+
+# Enough for every real account balance on a small ISP while keeping the
+# email readable; the summary line always has the full count and total.
+BALANCE_ROWS_LIMIT = 200
 
 
 @shared_task
@@ -212,7 +236,8 @@ def send_daily_report(day=None, force=False):
 
     pdf = export_response(
         'pdf', filename=f'daily_report_{day}', title=title, summary=summary,
-        sections=[Section(cols, rows, heading=heading, numeric=(1,)) for heading, cols, rows in sections],
+        sections=[Section(cols, rows, heading=heading, numeric=(len(cols) - 1,) if heading.startswith('Customers') else (1,))
+                  for heading, cols, rows in sections],
     ).content
     figures = dict(summary)
     top = sections[0][2][0] if sections[0][2] else None

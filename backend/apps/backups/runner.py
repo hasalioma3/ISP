@@ -3,6 +3,7 @@ Builds one backup archive: everything needed to bring the system back on
 a new host.
 
     manifest.json                what's inside, versions, counts
+    RESTORE.md                   step-by-step restore guide for this system
     database/database.dump       pg_dump custom format (or database.sqlite3)
     routers/<name>/...           see apps.backups.routers
     media/...                    uploaded logos, receipts, attachments
@@ -165,6 +166,13 @@ def run(backup):
             p.write_text(json.dumps(manifest, indent=2, default=str))
             tar.add(p, arcname='manifest.json')
 
+            # How to bring this back, inside the archive for whoever opens it
+            # on a bare machine (see apps.backups.restore.restore_guide).
+            from apps.backups.restore import restore_guide
+            p = work / 'RESTORE.md'
+            p.write_text(restore_guide(cfg, manifest))
+            tar.add(p, arcname='RESTORE.md')
+
         final = archive
         if encrypt:
             from apps.backups.crypto import encrypt_file
@@ -178,6 +186,8 @@ def run(backup):
         backup.contents = contents
         backup.warnings = warnings
         backup.status = 'partial' if warnings else 'ok'
+        from apps.backups.restore import write_guide_file
+        write_guide_file()
     except Exception as e:
         logger.exception('Backup %s failed', backup.pk)
         backup.status = 'failed'

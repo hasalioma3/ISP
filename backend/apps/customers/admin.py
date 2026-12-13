@@ -7,11 +7,11 @@ from .models import Customer
 class CustomerAdmin(UserAdmin):
     list_display = ['username', 'phone_number', 'service_type', 'status', 'is_verified', 'created_at']
     list_filter = ['service_type', 'status', 'is_verified', 'created_at']
-    search_fields = ['username', 'phone_number', 'email', 'first_name', 'last_name']
+    search_fields = ['username', 'phone_number', 'secondary_phone_number', 'email', 'first_name', 'last_name']
     
     fieldsets = UserAdmin.fieldsets + (
         ('ISP Information', {
-            'fields': ('phone_number', 'id_number', 'address', 'service_type', 'status')
+            'fields': ('phone_number', 'secondary_phone_number', 'id_number', 'address', 'service_type', 'status')
         }),
         ('PPPoE Credentials', {
             'fields': ('pppoe_username', 'pppoe_password')

@@ -63,3 +63,39 @@ def hash_phone(phone_number):
 def is_msisdn_hash(value):
     value = (value or '').lower()
     return len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+
+def customers_for_msisdn(msisdn):
+    """Customers whose primary or secondary number is the paying MSISDN --
+    compared by hash when Safaricom sent one (the normal case), else by the
+    last nine digits. Primary-number matches come first."""
+    from django.db.models import Case, IntegerField, Q, Value, When
+    from apps.customers.models import Customer
+
+    msisdn = (msisdn or '').strip()
+    if not msisdn:
+        return Customer.objects.none()
+    if is_msisdn_hash(msisdn):
+        h = msisdn.lower()
+        primary, secondary = Q(phone_hash=h), Q(secondary_phone_hash=h)
+    else:
+        tail = ''.join(ch for ch in msisdn if ch.isdigit())[-9:]
+        if len(tail) < 9:
+            return Customer.objects.none()
+        primary, secondary = Q(phone_number__endswith=tail), Q(secondary_phone_number__endswith=tail)
+    return (Customer.objects.filter(is_staff=False).filter(primary | secondary)
+            .annotate(_rank=Case(When(primary, then=Value(0)), default=Value(1), output_field=IntegerField()))
+            .order_by('_rank', 'pk'))
+
+
+def number_matches_msisdn(number, msisdn):
+    """Is `number` (as staff typed it) the phone that paid? Checked against
+    Safaricom's hash by hashing the typed number -- never by reversing the
+    hash. True when the payment carries no MSISDN to check against."""
+    msisdn = (msisdn or '').strip()
+    if not msisdn:
+        return True
+    if is_msisdn_hash(msisdn):
+        return hash_phone(number) == msisdn.lower()
+    digits = ''.join(ch for ch in msisdn if ch.isdigit())
+    return len(digits) >= 9 and normalize_phone(number)[-9:] == digits[-9:]

@@ -5,6 +5,7 @@ import { Plus, Pencil, Trash2, X, Package, Download, Upload } from 'lucide-react
 import toast from 'react-hot-toast';
 import { downloadBlob } from '../../utils/downloadBlob';
 import { formatPlanDuration } from '../../components/savanna/format';
+import FreeTrialCard from '../../components/FreeTrialCard';
 
 const emptyForm = {
     name: '', description: '', service_type: 'pppoe',
@@ -168,6 +169,8 @@ export default function BillingPlans() {
                     </button>
                 </div>
             </div>
+
+            <FreeTrialCard plans={plans} />
 
             {importResult && (
                 <div className="mb-6 bg-card rounded-2xl shadow-sm border border-border p-4">

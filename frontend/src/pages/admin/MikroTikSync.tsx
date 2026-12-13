@@ -1,12 +1,17 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { adminAPI } from '../../services/api';
 import { toast } from 'react-hot-toast';
-import { Loader2, Router as RouterIcon, ShieldCheck, ShieldAlert, Plus, Pencil, Trash2, X, Wifi } from 'lucide-react';
+import { BookOpen, ChevronDown, Download, Loader2, Router as RouterIcon, ShieldCheck, ShieldAlert, Plus, Pencil, Trash2, X, Wifi } from 'lucide-react';
 import { useAuthStore } from '../../store/authStore';
 import RouterStatusBadge from '../../components/RouterStatusBadge';
+import GuideMarkdown, { parseGuide } from '../../components/GuideMarkdown';
+// The one copy of the guide (also readable in the repo).
+import resetGuide from '../../content/mikrotik-reset-setup.md?raw';
+import wireguardGuide from '../../content/mikrotik-wireguard-setup.md?raw';
+import wireguardScript from '../../content/mikrotik-wireguard-setup.rsc?raw';
 
-type ActionKey = 'backup' | 'sync_profiles' | 'sync_users' | 'enable_wan_access' | 'disable_wan_access' | 'enable_mgmt_vlan' | 'disable_mgmt_vlan' | 'restart' | 'sync_hotspot_login_page';
+type ActionKey = 'backup' | 'sync_profiles' | 'sync_users' | 'enable_wan_access' | 'disable_wan_access' | 'enable_mgmt_vlan' | 'disable_mgmt_vlan' | 'restart' | 'sync_hotspot_login_page' | 'enable_renewal_portal' | 'disable_renewal_portal';
 
 const ACTIONS: { key: ActionKey; label: string; description: string; className: string }[] = [
     {
@@ -58,6 +63,18 @@ const ACTIONS: { key: ActionKey; label: string; description: string; className: 
         className: 'bg-gray-500 hover:bg-gray-600',
     },
     {
+        key: 'enable_renewal_portal',
+        label: 'Enable Expired PPPoE Renewal Portal',
+        description: 'When a PPPoE plan runs out, the customer stays connected but can only open the renewal page (their phone or laptop shows “Sign in to network”). They are signed in automatically, can renew or change plan, use loyalty points and pay by M-Pesa, and are back online seconds after paying. Adds a PPP profile, firewall/NAT rules and turns on the router’s web proxy (closed to everyone but expired customers). Customers already expired are moved onto it now. Re-run after changing the portal URL.',
+        className: 'bg-emerald-600 hover:bg-emerald-700',
+    },
+    {
+        key: 'disable_renewal_portal',
+        label: 'Disable Renewal Portal',
+        description: 'Back to cutting expired PPPoE customers off completely. Removes everything the action above added.',
+        className: 'bg-gray-500 hover:bg-gray-600',
+    },
+    {
         key: 'restart',
         label: 'Restart Router',
         description: 'Reboots this router. Connected customers lose service for a minute or two.',
@@ -75,6 +92,8 @@ const runAction = (id: number, key: ActionKey) => {
         case 'disable_wan_access': return adminAPI.disableWanAccess(id);
         case 'enable_mgmt_vlan': return adminAPI.enableMgmtVlan(id);
         case 'disable_mgmt_vlan': return adminAPI.disableMgmtVlan(id);
+        case 'enable_renewal_portal': return adminAPI.enableRenewalPortal(id);
+        case 'disable_renewal_portal': return adminAPI.disableRenewalPortal(id);
         case 'restart': return adminAPI.restartRouter(id);
     }
 };
@@ -101,7 +120,7 @@ const emptyForm = {
 export default function MikroTikSync() {
     const user = useAuthStore((state) => state.user);
     const canManage = !!user?.is_superuser || user?.role === 'admin';
-    const ADMIN_ONLY_ACTIONS: ActionKey[] = ['backup', 'enable_wan_access', 'disable_wan_access', 'enable_mgmt_vlan', 'disable_mgmt_vlan', 'restart', 'sync_hotspot_login_page'];
+    const ADMIN_ONLY_ACTIONS: ActionKey[] = ['backup', 'enable_wan_access', 'disable_wan_access', 'enable_mgmt_vlan', 'disable_mgmt_vlan', 'restart', 'sync_hotspot_login_page', 'enable_renewal_portal', 'disable_renewal_portal'];
     const visibleActions = canManage ? ACTIONS : ACTIONS.filter((a) => !ADMIN_ONLY_ACTIONS.includes(a.key));
     const [loadingKey, setLoadingKey] = useState<string | null>(null);
     const [logsByRouter, setLogsByRouter] = useState<Record<number, string[]>>({});
@@ -121,6 +140,11 @@ export default function MikroTikSync() {
     const [provisionPassword, setProvisionPassword] = useState('');
     const [provisionPortalUrl, setProvisionPortalUrl] = useState('');
     const [provisionSubmitting, setProvisionSubmitting] = useState(false);
+    const isSuperuser = !!user?.is_superuser;
+    const [resetRouter, setResetRouter] = useState<any | null>(null);
+    const [resetConfirm, setResetConfirm] = useState('');
+    const [resetSubnet, setResetSubnet] = useState('192.168.88.0/24');
+    const [resetSubmitting, setResetSubmitting] = useState(false);
 
     // Scheduled backup/update modal
     type TaskSchedule = { frequency: string; time: string };
@@ -222,6 +246,8 @@ export default function MikroTikSync() {
     const handleAction = async (routerId: number, action: ActionKey) => {
         if (action === 'restart' && !window.confirm('Restart this router? Connected customers will lose service for a minute or two.')) return;
         if (action === 'enable_mgmt_vlan' && !window.confirm('Add a radio management VLAN (with DHCP, NAT and firewall rules) to this router? Customer traffic is not affected. A config snapshot is taken first.')) return;
+        if (action === 'enable_renewal_portal' && !window.confirm('Turn on the renewal portal for expired PPPoE customers on this router? Customers already expired are moved onto it now (their connection drops for a few seconds and comes back walled off). A config snapshot is taken first.')) return;
+        if (action === 'disable_renewal_portal' && !window.confirm('Turn the renewal portal off? Expired PPPoE customers on it are disconnected completely, as before.')) return;
         if (action === 'disable_mgmt_vlan' && !window.confirm('Remove the radio management VLAN? Any radio set to use it becomes unreachable until its Management VLAN is turned off.')) return;
         const loadingId = `${routerId}-${action}`;
         setLoadingKey(loadingId);
@@ -345,6 +371,23 @@ export default function MikroTikSync() {
 
     const closeProvisionModal = () => setProvisionRouter(null);
 
+    const submitFactoryReset = async () => {
+        if (!resetRouter || resetConfirm.trim() !== resetRouter.name) return;
+        setResetSubmitting(true);
+        try {
+            const response = await adminAPI.factoryResetRouter(resetRouter.id, resetConfirm.trim(), resetSubnet.trim());
+            applyResult(resetRouter.id, response.data, 'factory_reset');
+            refetch();
+            setResetRouter(null);
+        } catch (err: any) {
+            const message = err.response?.data?.error || 'Failed to reset the router';
+            toast.error(message);
+            setLogsByRouter((prev) => ({ ...prev, [resetRouter.id]: [`System Error: ${message}`] }));
+        } finally {
+            setResetSubmitting(false);
+        }
+    };
+
     const submitProvision = async () => {
         if (!provisionRouter) return;
         if (!provisionUsername || !provisionPassword) {
@@ -380,6 +423,31 @@ export default function MikroTikSync() {
                 )}
             </div>
 
+            {!isLoading && (
+                <SetupGuide
+                    markdown={resetGuide}
+                    storageKey="network-reset-guide-open"
+                    defaultOpen={routers?.length === 0}
+                    title="Setting up a router after a reset"
+                    subtitle="Commands to paste into the router so this portal can reach it, then the buttons to press here."
+                />
+            )}
+            {!isLoading && isSuperuser && (
+                <SetupGuide
+                    markdown={wireguardGuide}
+                    storageKey="network-wireguard-guide-open"
+                    defaultOpen={false}
+                    title="Reaching a remote router over WireGuard"
+                    subtitle="For a router at another site: connect it to the office VPN, then add it here by its VPN address."
+                    action={
+                        <button onClick={downloadWireguardScript}
+                            className="mb-5 inline-flex items-center gap-2 rounded bg-primary px-4 py-2 text-sm font-medium text-white hover:bg-primary/90">
+                            <Download className="h-4 w-4" /> Download the setup script (mikrotik-wireguard-setup.rsc)
+                        </button>
+                    }
+                />
+            )}
+
             {isLoading ? (
                 <div className="flex justify-center items-center py-16 text-muted-foreground">
                     <Loader2 className="h-6 w-6 animate-spin mr-2" />
@@ -414,6 +482,11 @@ export default function MikroTikSync() {
                                             <ShieldAlert className="h-4 w-4" /> Not provisioned
                                         </span>
                                     )}
+                                    {router.expired_portal_enabled && (
+                                        <span className="flex items-center gap-1 text-emerald-700 bg-emerald-50 px-3 py-1 rounded-full" title="Expired PPPoE customers get the renewal page instead of being cut off">
+                                            Renewal portal on
+                                        </span>
+                                    )}
                                     {canManage && (
                                         <>
                                             <button onClick={() => openEditForm(router)} title="Edit" className="p-2 text-muted-foreground hover:text-primary hover:bg-primary/10 rounded-lg">
@@ -446,6 +519,16 @@ export default function MikroTikSync() {
                                         className="py-2 px-3 rounded text-white text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed bg-teal-600 hover:bg-teal-700"
                                     >
                                         Schedule Backup & Updates
+                                    </button>
+                                )}
+                                {isSuperuser && (
+                                    <button
+                                        title="Wipe the router's configuration and hotspot files for a fresh Provision, keeping its users and the portal's access, with automatic internet and a new management network."
+                                        onClick={() => { setResetRouter(router); setResetConfirm(''); setResetSubnet('192.168.88.0/24'); }}
+                                        disabled={loadingKey !== null}
+                                        className="py-2 px-3 rounded text-white text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed bg-red-700 hover:bg-red-800"
+                                    >
+                                        Factory Reset (keep access)
                                     </button>
                                 )}
                                 {visibleActions.map((a) => {
@@ -706,6 +789,141 @@ export default function MikroTikSync() {
                             </button>
                         </div>
                     </div>
+                </div>
+            )}
+
+            {resetRouter && (
+                <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+                    <div className="bg-card rounded-xl shadow-xl w-full max-w-lg">
+                        <div className="flex items-center justify-between p-5 border-b">
+                            <h2 className="text-lg font-semibold">Factory reset "{resetRouter.name}"</h2>
+                            <button onClick={() => setResetRouter(null)} className="p-1 text-muted-foreground">
+                                <X className="h-5 w-5" />
+                            </button>
+                        </div>
+                        <div className="p-5 space-y-4 text-sm">
+                            <div>
+                                <p className="font-semibold text-foreground mb-1">Kept</p>
+                                <ul className="list-disc pl-5 text-muted-foreground space-y-0.5">
+                                    <li>The router's users, including this portal's login, and its name</li>
+                                    <li>The portal access rules from the reset guide (API, Winbox, SSH, ping from private networks)</li>
+                                    <li>WireGuard tunnels (e.g. the VPN a remote router is reached through), with their addresses, routes and firewall/NAT rules</li>
+                                </ul>
+                            </div>
+                            <div>
+                                <p className="font-semibold text-foreground mb-1">Wiped</p>
+                                <ul className="list-disc pl-5 text-muted-foreground space-y-0.5">
+                                    <li>Everything else, including the default bridge and DHCP server: hotspot, PPPoE server and secrets, pools, NAT, queues and firewall</li>
+                                    <li>All hotspot files and folders (login page and the rest)</li>
+                                    <li>Every customer on this router is offline until you provision and sync again</li>
+                                </ul>
+                            </div>
+                            <div>
+                                <p className="font-semibold text-foreground mb-1">Set up fresh</p>
+                                <ul className="list-disc pl-5 text-muted-foreground space-y-0.5">
+                                    <li>Internet on ether1 set to automatic (DHCP). If it has a static address now, reserve its address on the uplink so the portal still finds it</li>
+                                    <li><span className="font-mono">management_bridge</span> with every other port, a DHCP server and DNS for the network below. Provision later moves every other port (ether3 and up, SFP, Wi-Fi) to the hotspot, leaving ether2 for management</li>
+                                </ul>
+                            </div>
+                            <div>
+                                <label className="block font-medium text-foreground/80 mb-1">Management network</label>
+                                <input className="w-full border rounded px-3 py-2 font-mono" value={resetSubnet}
+                                    onChange={(e) => setResetSubnet(e.target.value)} placeholder="192.168.88.0/24" />
+                                <p className="text-xs text-muted-foreground mt-1">
+                                    The router takes the first address (e.g. 192.168.88.1); devices on its ports get the rest by DHCP.
+                                    Must not overlap the hotspot or PPPoE networks or the uplink the router's WAN is on.
+                                </p>
+                            </div>
+                            <p className="text-muted-foreground">
+                                A full configuration backup is saved first; nothing happens if it can't be. The router restarts and is
+                                back in 1–2 minutes. Then: <span className="font-semibold text-foreground">Test Connection</span>,{' '}
+                                <span className="font-semibold text-foreground">Provision</span>,{' '}
+                                <span className="font-semibold text-foreground">Sync Profiles</span>,{' '}
+                                <span className="font-semibold text-foreground">Sync Users</span>, and re-enable the renewal portal / WAN
+                                management if you use them.
+                            </p>
+                            <div>
+                                <label className="block font-medium text-foreground/80 mb-1">
+                                    Type <span className="font-mono">{resetRouter.name}</span> to confirm
+                                </label>
+                                <input className="w-full border rounded px-3 py-2" value={resetConfirm} autoFocus
+                                    onChange={(e) => setResetConfirm(e.target.value)}
+                                    onKeyDown={(e) => e.key === 'Enter' && submitFactoryReset()} />
+                            </div>
+                        </div>
+                        <div className="flex justify-end gap-3 p-5 border-t bg-secondary rounded-b-xl">
+                            <button onClick={() => setResetRouter(null)} className="px-4 py-2 text-sm font-medium text-foreground/80 hover:bg-accent rounded">
+                                Cancel
+                            </button>
+                            <button
+                                onClick={submitFactoryReset}
+                                disabled={resetSubmitting || resetConfirm.trim() !== resetRouter.name || !resetSubnet.trim()}
+                                className="px-4 py-2 text-sm font-medium text-white bg-red-700 hover:bg-red-800 rounded disabled:opacity-50"
+                            >
+                                {resetSubmitting ? 'Backing up and resetting...' : 'Reset router'}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+}
+
+/** The WireGuard setup script, bundled with the page (one copy, in
+ * src/content), handed over as a file to drag into the router's Files. */
+function downloadWireguardScript() {
+    const url = URL.createObjectURL(new Blob([wireguardScript], { type: 'text/plain' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'mikrotik-wireguard-setup.rsc';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * A setup guide shown on the Network page so it's at hand while setting a
+ * router up ("after a reset", "over WireGuard"). Folded away once read (the
+ * choice is remembered per guide), and open by itself when `defaultOpen`.
+ */
+function SetupGuide({ markdown, storageKey, defaultOpen, title, subtitle, action }: {
+    markdown: string; storageKey: string; defaultOpen: boolean; title: string; subtitle: string; action?: React.ReactNode;
+}) {
+    const blocks = useMemo(() => parseGuide(markdown), [markdown]);
+    const steps = blocks.filter((b): b is Extract<typeof b, { kind: 'h' }> => b.kind === 'h' && b.level === 2);
+    const [open, setOpen] = useState(() => {
+        const saved = localStorage.getItem(storageKey);
+        return saved === null ? defaultOpen : saved === '1';
+    });
+    const toggle = () => {
+        localStorage.setItem(storageKey, open ? '0' : '1');
+        setOpen(!open);
+    };
+    return (
+        <div className="mb-6 rounded-2xl border border-border bg-card shadow-sm">
+            <button onClick={toggle} className="flex w-full items-center justify-between gap-3 p-5 text-left">
+                <span className="flex items-center gap-3">
+                    <BookOpen className="h-5 w-5 text-primary" />
+                    <span>
+                        <span className="block font-semibold text-foreground">{title}</span>
+                        <span className="block text-sm text-muted-foreground">{subtitle}</span>
+                    </span>
+                </span>
+                <ChevronDown className={`h-5 w-5 shrink-0 text-muted-foreground transition-transform ${open ? 'rotate-180' : ''}`} />
+            </button>
+            {open && (
+                <div className="border-t border-border px-5 pb-6 pt-4">
+                    {action}
+                    <nav className="mb-5 flex flex-wrap gap-2" aria-label="Guide steps">
+                        {steps.map((h) => (
+                            <a key={h.id} href={`#${h.id}`}
+                               onClick={(e) => { e.preventDefault(); document.getElementById(h.id)?.scrollIntoView({ behavior: 'smooth' }); }}
+                               className="rounded-full bg-secondary px-3 py-1 text-[12.5px] font-semibold text-foreground hover:bg-secondary/70">
+                                {h.text}
+                            </a>
+                        ))}
+                    </nav>
+                    <GuideMarkdown blocks={blocks} />
                 </div>
             )}
         </div>

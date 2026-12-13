@@ -4,7 +4,7 @@ import toast from 'react-hot-toast';
 import { MessageSquare, Send, QrCode, CheckCircle2, Radio } from 'lucide-react';
 import { notificationAPI } from '../../services/api';
 import { getErrorMessage } from '../../utils/getErrorMessage';
-import MessageTemplatesSection, { useMessageTemplates } from './MessageTemplatesSection';
+import MessageTemplatesSection, { SystemTemplateRow, useMessageTemplates } from './MessageTemplatesSection';
 
 const SECTION_CARD = 'bg-card border rounded-lg p-4 sm:p-5';
 
@@ -13,6 +13,7 @@ export default function NotificationsTab() {
         <div className="space-y-6 max-w-2xl">
             <AdminContactsSection />
             <SalesContactsSection />
+            <WelcomeSection />
             <ConfirmationsSection />
             <RenewalRemindersSection />
             <UsageAlertsSection />
@@ -23,6 +24,71 @@ export default function NotificationsTab() {
             <TelegramSection />
             <EmailSection />
             <BroadcastSection />
+        </div>
+    );
+}
+
+/**
+ * The one-time message a new customer gets (registration, staff-created
+ * account, voucher redemption): on/off, which channels, and its wording --
+ * the same 'welcome' template that's listed under Message templates, shown
+ * here too so it can be changed next to the channel choice.
+ */
+function WelcomeSection() {
+    const { data: settings } = useQuery({
+        queryKey: ['notification-settings'],
+        queryFn: async () => (await notificationAPI.getSettings()).data,
+    });
+    const { data: templates } = useMessageTemplates();
+    const save = useSettingsSave('Welcome message saved');
+    const enabled = settings?.welcome_enabled ?? true;
+    const channels = settings?.welcome_channels ?? 'sms,telegram';
+    const template = templates?.system.find((t) => t.key === 'welcome');
+
+    const toggleChannel = (value: string, on: boolean) => {
+        const next = csvToggle(channels, value, on);
+        if (!next) { toast.error('Keep at least one channel'); return; }
+        save.mutate({ welcome_channels: next });
+    };
+
+    return (
+        <div className={SECTION_CARD}>
+            <h3 className="text-lg font-bold mb-1">Welcome message</h3>
+            <p className="text-sm text-muted-foreground mb-3">
+                Sent once when a new customer account is created (sign-up, added by staff, or a voucher redeemed), with
+                their login details when there are any.
+            </p>
+            <label className="flex items-center gap-2 text-sm mb-4">
+                <input type="checkbox" checked={enabled} disabled={save.isPending}
+                    onChange={(e) => save.mutate({ welcome_enabled: e.target.checked })} />
+                Send a welcome message to new customers
+            </label>
+            <div className="text-sm mb-4">
+                <p className="font-medium text-foreground/80 mb-1">Send by</p>
+                <div className="flex flex-wrap gap-x-5 gap-y-1">
+                    {[['sms', 'SMS'], ['whatsapp', 'WhatsApp'], ['telegram', 'Telegram'], ['email', 'Email']].map(([v, l]) => (
+                        <label key={v} className="flex items-center gap-2">
+                            <input type="checkbox" disabled={!enabled || save.isPending} checked={channels.split(',').includes(v)}
+                                onChange={(e) => toggleChannel(v, e.target.checked)} />
+                            {l}
+                        </label>
+                    ))}
+                </div>
+                <p className="text-xs text-muted-foreground mt-1">
+                    Every ticked channel the customer has (a phone number, a linked Telegram chat, an email address) is used.
+                </p>
+                <label className="flex items-center gap-2 mt-2">
+                    <input type="checkbox" disabled={!enabled || save.isPending} checked={settings?.welcome_sms_fallback ?? true}
+                        onChange={(e) => save.mutate({ welcome_sms_fallback: e.target.checked })} />
+                    If none of those gets through, send it by SMS
+                </label>
+            </div>
+            {template && (
+                <div className="border-t pt-1">
+                    <p className="text-xs text-muted-foreground mt-2">Wording (click to edit):</p>
+                    <SystemTemplateRow template={template} />
+                </div>
+            )}
         </div>
     );
 }
@@ -397,7 +463,7 @@ function SuperadminEmailsSection() {
                 <label className="flex items-start gap-2 text-sm">
                     <input type="checkbox" className="mt-0.5" checked={!!settings?.daily_report_enabled} disabled={save.isPending}
                         onChange={(e) => save.mutate({ daily_report_enabled: e.target.checked })} />
-                    <span><span className="font-medium">Daily sales report at 11 pm</span> -- revenue, payments, sales by plan and by payment method, with a PDF copy.</span>
+                    <span><span className="font-medium">Daily sales report at 11 pm</span> -- revenue, payments, sales by plan and by payment method, customers with money in their account, with a PDF copy.</span>
                 </label>
                 <label className="flex items-start gap-2 text-sm">
                     <input type="checkbox" className="mt-0.5" checked={!!settings?.admin_event_emails} disabled={save.isPending}

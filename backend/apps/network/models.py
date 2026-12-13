@@ -2,6 +2,7 @@ from django.conf import settings
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 from apps.customers.models import Customer
+from apps.notifications.fields import EncryptedCharField
 
 
 def default_portal_url():
@@ -49,6 +50,13 @@ class Router(models.Model):
         max_length=200, blank=True, default=default_portal_url,
         help_text="External captive portal URL, e.g. https://yourdomain.com/portal"
     )
+
+    # Expired PPPoE customers are kept connected on a walled-off profile
+    # that only reaches the renewal portal, instead of being disabled (see
+    # MIKROTIK_EXPIRED_SUBNET in settings). Set by "Enable renewal portal",
+    # which also puts the router-side rules in place; off = the old
+    # behaviour (secret disabled on expiry).
+    expired_portal_enabled = models.BooleanField(default=False)
 
     # Status
     is_active = models.BooleanField(default=True)
@@ -133,6 +141,13 @@ class PPPoESecret(models.Model):
     # Sync Status
     synced_to_router = models.BooleanField(default=False)
     last_sync = models.DateTimeField(blank=True, null=True)
+
+    # Set while the customer is expired and parked on the renewal-portal
+    # profile: the fixed address the router gives them, and since when.
+    # portal_since is part of the sign-in token, so a token stops working
+    # the moment they renew (or are put on the portal again later).
+    portal_address = models.GenericIPAddressField(blank=True, null=True)
+    portal_since = models.DateTimeField(blank=True, null=True)
     
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -228,6 +243,10 @@ class ActiveSession(models.Model):
     # Network Information
     ip_address = models.GenericIPAddressField()
     mac_address = models.CharField(max_length=17, blank=True, null=True)
+    # Hotspot sessions only: the router's hotspot server the client is on,
+    # which is what tells one spot from another on a shared router (see
+    # HotspotLocation).
+    hotspot_server = models.CharField(max_length=64, blank=True, default='')
     
     # Usage Statistics
     upload_bytes = models.BigIntegerField(default=0)
@@ -255,6 +274,141 @@ class ActiveSession(models.Model):
     @property
     def total_gb(self):
         return round(self.total_bytes / (1024 ** 3), 2)
+
+
+class HotspotLocation(models.Model):
+    """
+    A named hotspot spot. A spot is recognised by either or both of:
+
+    - a hotspot server on its router (its own interface/VLAN; RouterOS
+      reports the server on every hotspot session), and/or
+    - the access points that broadcast it (AccessPoint below): several
+      spots can share one router port and one hotspot server, and then
+      only the access points know which spot a device is at.
+
+    Sessions and usage store the raw router + server (and access point),
+    so naming or renaming a spot later also applies to what was recorded
+    before. A server that isn't named yet still shows in the report under
+    its router and server name.
+    """
+    router = models.ForeignKey(Router, on_delete=models.CASCADE, related_name='hotspot_locations')
+    # Blank for a spot told apart only by its access points.
+    hotspot_server = models.CharField(max_length=64, blank=True, default='')
+    name = models.CharField(max_length=100)
+    notes = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'hotspot_locations'
+        ordering = ['name']
+        constraints = [
+            models.UniqueConstraint(fields=['router', 'hotspot_server'], condition=~models.Q(hotspot_server=''),
+                                    name='hotspot_location_unique_server'),
+        ]
+
+    def __str__(self):
+        return f'{self.name} ({self.router.name}{" / " + self.hotspot_server if self.hotspot_server else ""})'
+
+
+class AccessPoint(models.Model):
+    """
+    A Wi-Fi unit broadcasting the hotspot SSID at a spot (e.g. a NanoStation
+    M2). Polled every minute for the devices connected to it
+    (services/access_points.py), which is how a buyer's device is placed
+    at a spot when several spots share one router port. Needs a fixed IP
+    the billing server can reach, and a login on the unit.
+    """
+    KIND_CHOICES = [
+        ('airos', 'Ubiquiti airOS (NanoStation / airMAX M)'),
+        ('tplink_eap', 'TP-Link EAP, standalone (EAP110-Outdoor)'),
+    ]
+
+    location = models.ForeignKey(HotspotLocation, on_delete=models.CASCADE, related_name='access_points')
+    name = models.CharField(max_length=100)
+    kind = models.CharField(max_length=20, choices=KIND_CHOICES, default='airos')
+    ip_address = models.GenericIPAddressField()
+    use_https = models.BooleanField(default=True)
+    username = models.CharField(max_length=100)
+    # Encrypted at rest with NOTIFICATIONS_ENCRYPTION_KEY (same field as
+    # the notification credentials); never returned by the API.
+    password = EncryptedCharField(max_length=512, blank=True)
+    is_active = models.BooleanField(default=True)
+
+    # Written by the poll.
+    last_polled_at = models.DateTimeField(null=True, blank=True)
+    last_ok_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.CharField(max_length=255, blank=True)
+    client_count = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'access_points'
+        ordering = ['location__name', 'name']
+
+    def __str__(self):
+        return f'{self.name} ({self.ip_address})'
+
+
+class LoadTestAgentSettings(models.Model):
+    """Where the load-test agent is (one row, set on the Load Test page).
+    The token is encrypted at rest and never sent back out."""
+    url = models.CharField(max_length=200, blank=True)
+    token = EncryptedCharField(max_length=512, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'load_test_agent_settings'
+
+    @classmethod
+    def load(cls):
+        return cls.objects.get_or_create(pk=1)[0]
+
+
+class LoadTest(models.Model):
+    """
+    One load test of a router (services/loadtest.py): N PPPoE and N hotspot
+    customers played by the load-test agent, with the router's CPU, memory
+    and session counts and the agent's login/traffic numbers sampled every
+    few seconds into `timeline`, and the totals in `summary`.
+    """
+    STATUS_CHOICES = [(s, s) for s in ('queued', 'preparing', 'running', 'stopping', 'cleaning', 'finished',
+                                        'stopped', 'failed')]
+    router = models.ForeignKey(Router, on_delete=models.SET_NULL, null=True, related_name='load_tests')
+    router_name = models.CharField(max_length=100)
+    params = models.JSONField(default=dict)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='queued')
+    log = models.JSONField(default=list)
+    timeline = models.JSONField(default=list)
+    summary = models.JSONField(default=dict)
+    error = models.TextField(blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'load_tests'
+        ordering = ['-created_at']
+
+    ACTIVE = ('queued', 'preparing', 'running', 'stopping', 'cleaning')
+
+
+class WifiSighting(models.Model):
+    """
+    One unbroken stretch of a device being connected to one access point:
+    opened when a poll first sees it there, its last_seen pushed forward by
+    every poll that still does. "Where was this phone at 14:05?" is then
+    the stretch covering 14:05 -- that is how a sale is placed at the spot
+    the buyer was at when paying.
+    """
+    access_point = models.ForeignKey(AccessPoint, on_delete=models.CASCADE, related_name='sightings')
+    mac_address = models.CharField(max_length=17)
+    first_seen = models.DateTimeField()
+    last_seen = models.DateTimeField()
+
+    class Meta:
+        db_table = 'wifi_sightings'
+        indexes = [models.Index(fields=['mac_address', 'last_seen'])]
 
 
 class StaticQueueCounter(models.Model):

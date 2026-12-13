@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { adminAPI, billingAPI, siteSettingsAPI } from '../../services/api';
-import { Users as UsersIcon, CreditCard, Plus, Pencil, Trash2, X, Copy, ShieldCheck, Image as ImageIcon, Building2, Download, Upload, UploadCloud, ShieldAlert, Bell, DatabaseBackup, FileText, Archive } from 'lucide-react';
+import { Users as UsersIcon, CreditCard, Plus, Pencil, Trash2, X, Copy, ShieldCheck, Image as ImageIcon, Building2, Download, Upload, UploadCloud, Bell, DatabaseBackup, FileText, Archive } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useSiteSettings } from '../../hooks/useSiteSettings';
 import { downloadBlob } from '../../utils/downloadBlob';
@@ -26,23 +26,25 @@ const ROLE_BADGE: Record<string, string> = {
 
 export default function Settings() {
     const [urlParams] = useSearchParams();
-    const [activeTab, setActiveTab] = useState(urlParams.get('tab') || 'branding');
     const user = useAuthStore((state) => state.user);
-    // Every tab on this page (branding, staff, manual customer, bulk
-    // import) is admin/sales-only on the backend already -- this just
-    // keeps a technician who navigates here directly (the nav link is
-    // already hidden for them) from seeing forms they can't actually
-    // submit instead of a confusing 403.
-    const canAccessSettings = !!user?.is_superuser || user?.role !== 'technician';
+    // Technicians install customers, so they may register one (the
+    // "Register Customer" tab) but see nothing else here -- every other tab
+    // is admin/sales-only on the backend too.
+    const isTechnician = !user?.is_superuser && user?.role === 'technician';
+    const [activeTab, setActiveTab] = useState(isTechnician ? 'manual' : (urlParams.get('tab') || 'branding'));
+    // Follow ?tab= when it changes while the page is open (e.g. the
+    // "Register Customer" quick action used from another Settings tab).
+    const tabParam = urlParams.get('tab');
+    useEffect(() => {
+        if (tabParam && !isTechnician) setActiveTab(tabParam);
+    }, [tabParam, isTechnician]);
 
-    if (!canAccessSettings) {
+    if (isTechnician) {
         return (
             <div>
-                <h1 className="text-2xl font-bold mb-6">System Settings</h1>
-                <div className="bg-card rounded-2xl shadow-sm border border-border p-12 text-center">
-                    <ShieldAlert className="h-10 w-10 text-red-400 mx-auto mb-3" />
-                    <h2 className="text-lg font-semibold text-foreground">Restricted</h2>
-                    <p className="text-sm text-muted-foreground mt-1">Technicians don't have access to system settings.</p>
+                <h1 className="text-2xl font-bold mb-6">Register Customer</h1>
+                <div className="bg-card rounded-2xl shadow-sm border border-border p-4 sm:p-6">
+                    <ManualUserTab />
                 </div>
             </div>
         );
@@ -83,7 +85,7 @@ export default function Settings() {
                             }`}
                     >
                         <CreditCard className="h-4 w-4 mr-2" />
-                        Manual Customer
+                        Register Customer
                     </button>
                     <button
                         onClick={() => setActiveTab('bulk-import')}
@@ -427,26 +429,37 @@ function StaffTab() {
 }
 
 function ManualUserTab() {
+    const user = useAuthStore((state) => state.user);
+    // New customers are registered without a plan and buy it themselves;
+    // only an admin may activate one (cash) during registration. Sales keep
+    // the plan field to renew an EXISTING customer by username (the backend
+    // refuses a plan for a new one). Technicians never pick a plan.
+    const isAdmin = !!user?.is_superuser || user?.role === 'admin';
+    const canActivate = isAdmin || user?.role === 'sales';
     const [formData, setFormData] = useState({
         username: '', first_name: '', last_name: '', phone_number: '', email: '',
         password: '', plan_id: '', service_type: 'pppoe', static_ip_address: '',
     });
+    const [sendDetails, setSendDetails] = useState(true);
     const [issuedCredentials, setIssuedCredentials] = useState<any>(null);
+    const [sentTo, setSentTo] = useState<string[]>([]);
 
     const { data: plans } = useQuery({
         queryKey: ['plans'],
         queryFn: async () => {
             const res = await billingAPI.getPlans();
             return res.data.results || res.data;
-        }
+        },
+        enabled: canActivate,
     });
 
     const createMutation = useMutation({
         mutationFn: adminAPI.manualSubscribe,
         onSuccess: (res) => {
-            toast.success(res.data.message || 'Customer activated successfully');
+            toast.success(res.data.message || 'Customer registered');
             if (res.data.credentials) {
                 setIssuedCredentials(res.data.credentials);
+                setSentTo(res.data.login_details_sent_to || []);
             }
             setFormData({ username: '', first_name: '', last_name: '', phone_number: '', email: '', password: '', plan_id: '', service_type: 'pppoe', static_ip_address: '' });
         },
@@ -458,7 +471,8 @@ function ManualUserTab() {
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
         setIssuedCredentials(null);
-        createMutation.mutate(formData);
+        const { plan_id, ...rest } = formData;
+        createMutation.mutate({ ...rest, ...(plan_id ? { plan_id } : {}), send_login_details: sendDetails });
     };
 
     const copyCredentials = () => {
@@ -475,10 +489,12 @@ function ManualUserTab() {
 
     return (
         <div className="max-w-md">
-            <h3 className="text-lg font-bold mb-1">Create PPPoE / Hotspot / Static Customer</h3>
+            <h3 className="text-lg font-bold mb-1">Register a PPPoE / Hotspot / Static Customer</h3>
             <p className="text-sm text-muted-foreground mb-4">
-                Create a customer manually and activate a plan for them (e.g. cash payment). If the username doesn't
-                already exist, a new account is created and login credentials are issued below.
+                Customers can't sign themselves up. Register them here: they get a portal login and a PPPoE / hotspot
+                login on their phone (and email), then log in to the portal and buy their plan.
+                {isAdmin && ' To take cash now instead, pick a plan; an existing username with a plan renews that customer.'}
+                {canActivate && !isAdmin && ' The plan field is only for renewing an existing customer (enter their username).'}
             </p>
             <form onSubmit={handleSubmit} className="space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -516,9 +532,9 @@ function ManualUserTab() {
                     </div>
                 </div>
                 <div>
-                    <label className="block text-sm font-medium text-foreground/80 mb-1">Phone Number (Optional)</label>
+                    <label className="block text-sm font-medium text-foreground/80 mb-1">Phone Number</label>
                     <input
-                        type="text"
+                        type="tel" required placeholder="0712345678"
                         className="w-full border rounded-lg px-3 py-2"
                         value={formData.phone_number}
                         onChange={e => setFormData({ ...formData, phone_number: e.target.value })}
@@ -556,26 +572,36 @@ function ManualUserTab() {
                         onChange={e => setFormData({ ...formData, password: e.target.value })}
                     />
                 </div>
-                <div>
-                    <label className="block text-sm font-medium text-foreground/80 mb-1">Plan</label>
-                    <select
-                        required
-                        className="w-full border rounded-lg px-3 py-2"
-                        value={formData.plan_id}
-                        onChange={e => setFormData({ ...formData, plan_id: e.target.value })}
-                    >
-                        <option value="">Select a plan...</option>
-                        {plans?.map((plan: any) => (
-                            <option key={plan.id} value={plan.id}>{plan.name} - KES {plan.price}</option>
-                        ))}
-                    </select>
-                </div>
+                {canActivate && (
+                    <div>
+                        <label className="block text-sm font-medium text-foreground/80 mb-1">
+                            {isAdmin ? 'Plan (optional, paid in cash now)' : 'Plan (only to renew an existing customer, paid in cash)'}
+                        </label>
+                        <select
+                            className="w-full border rounded-lg px-3 py-2"
+                            value={formData.plan_id}
+                            onChange={e => setFormData({ ...formData, plan_id: e.target.value })}
+                        >
+                            <option value="">{isAdmin ? 'No plan: the customer buys one after logging in' : 'No plan (new customer)'}</option>
+                            {plans?.map((plan: any) => (
+                                <option key={plan.id} value={plan.id}>{plan.name} - KES {plan.price}</option>
+                            ))}
+                        </select>
+                    </div>
+                )}
+                <label className="flex items-start gap-2 text-sm text-foreground/80">
+                    <input type="checkbox" className="mt-0.5" checked={sendDetails}
+                        onChange={(e) => setSendDetails(e.target.checked)} />
+                    <span>Send the login details (portal and PPPoE / hotspot) to the customer's phone, and email if given</span>
+                </label>
                 <button
                     type="submit"
                     disabled={createMutation.isPending}
                     className="w-full py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50"
                 >
-                    {createMutation.isPending ? 'Activating...' : 'Create & Activate'}
+                    {createMutation.isPending
+                        ? 'Saving...'
+                        : formData.plan_id ? (isAdmin ? 'Register / Renew (cash)' : 'Renew (cash)') : 'Register Customer'}
                 </button>
             </form>
 
@@ -599,7 +625,11 @@ function ManualUserTab() {
                             <p>Static IP: {issuedCredentials.static_ip_address}</p>
                         )}
                     </div>
-                    <p className="text-xs text-primary mt-2">This is shown once -- copy it now to hand to the customer.</p>
+                    <p className="text-xs text-primary mt-2">
+                        {sentTo.length
+                            ? `Sent to ${sentTo.join(' and ')}. Shown here once -- copy it if the customer needs it now.`
+                            : 'Not sent to the customer. Shown here once -- copy it now to hand to them.'}
+                    </p>
                 </div>
             )}
         </div>

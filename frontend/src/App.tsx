@@ -12,11 +12,12 @@ import { useSiteSettings } from './hooks/useSiteSettings';
 import CaptivePortal from './pages/portal/CaptivePortal';
 
 const Login = lazy(() => import('./pages/Login'));
-const Register = lazy(() => import('./pages/Register'));
 
 const CustomerDashboard = lazy(() => import('./pages/customer/Dashboard'));
 const Plans = lazy(() => import('./pages/customer/Plans'));
 const Payment = lazy(() => import('./pages/customer/Payment'));
+// Expired-PPPoE renewal portal: opened by the router's redirect, signs the customer in from its link.
+const Renew = lazy(() => import('./pages/portal/Renew'));
 const Usage = lazy(() => import('./pages/customer/Usage'));
 const OrderHistory = lazy(() => import('./pages/customer/OrderHistory'));
 const ActivationHistory = lazy(() => import('./pages/customer/ActivationHistory'));
@@ -39,6 +40,9 @@ const NotificationReport = lazy(() => import('./pages/admin/NotificationReport')
 const AuditLogs = lazy(() => import('./pages/admin/AuditLogs'));
 const Invoices = lazy(() => import('./pages/admin/Invoices'));
 const Loyalty = lazy(() => import('./pages/admin/Loyalty'));
+const HotspotLocations = lazy(() => import('./pages/admin/HotspotLocations'));
+const CPEDevices = lazy(() => import('./pages/admin/CPEDevices'));
+const LoadTest = lazy(() => import('./pages/admin/LoadTest'));
 
 /** Shown while a lazily loaded page's chunk downloads. */
 function PageFallback() {
@@ -100,10 +104,10 @@ function App() {
         <Routes>
           <Route path="/portal" element={<CaptivePortal />} />
           <Route path="/login" element={<Login />} />
-          <Route path="/register" element={<Register />} />
 
           <Route path="/plans" element={<Plans />} />
           <Route path="/payment" element={<Payment />} />
+          <Route path="/renew" element={<Renew />} />
 
           {/* Customer Portal Routes */}
           <Route
@@ -145,6 +149,9 @@ function App() {
             <Route path="logs" element={<AuditLogs />} />
             <Route path="invoices" element={<Invoices />} />
             <Route path="loyalty" element={<Loyalty />} />
+            <Route path="hotspot-locations" element={<HotspotLocations />} />
+            <Route path="cpe-devices" element={<CPEDevices />} />
+            <Route path="load-test" element={<LoadTest />} />
             <Route index element={<Navigate to="dashboard" />} />
           </Route>
 

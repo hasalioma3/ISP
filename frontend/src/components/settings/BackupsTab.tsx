@@ -3,13 +3,14 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
 import {
     CheckCircle2, ChevronDown, UploadCloud as CloudUpload, Copy, Download, ExternalLink, HardDrive, KeyRound, Loader2, Lock,
-    PlayCircle, RefreshCw, Server, Network, Trash2, AlertTriangle as TriangleAlert, XCircle,
+    PlayCircle, RefreshCw, Server, Network, Trash2, AlertTriangle as TriangleAlert, XCircle, RotateCcw, BookOpen, FileUp,
 } from 'lucide-react';
 import { backupAPI } from '../../services/api';
 import { getErrorMessage } from '../../utils/getErrorMessage';
 import { downloadBlob } from '../../utils/downloadBlob';
 import { formatDateEAT, timeAgo } from '../savanna';
 import { cn } from '@/lib/utils';
+import { useAuthStore } from '../../store/authStore';
 
 const CARD = 'bg-card border rounded-lg p-4 sm:p-5';
 const INPUT = 'w-full border rounded-lg px-3 py-2 text-sm';
@@ -50,6 +51,7 @@ export default function BackupsTab() {
     return (
         <div className="space-y-6 max-w-3xl">
             <BackupList />
+            <RestoreSection />
             {error && (
                 <div className={cn(CARD, 'border-bad/40 text-sm')}>
                     <p className="font-semibold text-bad"><XCircle className="mr-1 inline h-4 w-4" />Backup settings could not be loaded</p>
@@ -107,6 +109,18 @@ function BackupList() {
         if (!window.confirm(`Delete ${b.filename || 'this backup'} from this server?`)) return;
         try { await backupAPI.remove(b.id, remote); toast.success('Deleted'); refresh(); }
         catch (err: any) { toast.error(getErrorMessage(err, 'Could not delete')); }
+    };
+
+    const restoreThis = async (b: any) => {
+        const typed = window.prompt(
+            `Restore the backup from ${formatDateEAT(b.created_at, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}?\n\n`
+            + 'This REPLACES everything in the current database (customers, payments, settings) with what was in the backup. '
+            + 'The system is offline for a few minutes while it runs.\n\nType RESTORE to continue:');
+        if (!typed) return;
+        try {
+            const { data: r } = await backupAPI.restoreExisting(b.id, '', typed);
+            startedRestore(r.token);
+        } catch (err: any) { toast.error(err?.response?.data?.error || getErrorMessage(err, 'Could not start the restore')); }
     };
 
     const backups: any[] = data?.results ?? [];
@@ -176,6 +190,9 @@ function BackupList() {
                                             )}
                                             {b.downloadable && s?.nas_enabled && ['', 'failed', 'deleted'].includes(b.nas_status) && (
                                                 <button title="Copy to the NAS" onClick={() => retry(b, 'nas')} className="p-1.5 text-muted-foreground hover:text-primary"><Network className="h-4 w-4" /></button>
+                                            )}
+                                            {b.downloadable && (
+                                                <button title="Restore this backup" onClick={() => restoreThis(b)} className="p-1.5 text-muted-foreground hover:text-warn"><RotateCcw className="h-4 w-4" /></button>
                                             )}
                                             {b.status !== 'running' && (
                                                 <button title="Delete" onClick={() => remove(b)} className="p-1.5 text-muted-foreground hover:text-bad"><Trash2 className="h-4 w-4" /></button>
@@ -595,6 +612,187 @@ function NasSection() {
     );
 }
 
+// The running/last restore's token survives a page reload (the restore
+// outlives the browser tab); a restore started from a backup row tells the
+// restore card through an event.
+const RESTORE_KEY = 'isp-restore-token';
+function startedRestore(token: string) {
+    localStorage.setItem(RESTORE_KEY, token);
+    window.dispatchEvent(new Event('isp-restore-started'));
+}
+
+const STEPS = ['Uploading', 'Pausing background workers', 'Disconnecting other database sessions',
+    'Decrypting and restoring the database and files', 'Updating the database to this version', 'Restore complete'];
+
+/**
+ * Restore from a backup: the guide (also inside every archive as
+ * RESTORE.md), and an upload that restores in the background with live
+ * progress. Mid-restore the database -- including the staff account this
+ * page is signed in with -- is replaced, so progress is polled with the
+ * job's own token (no login), and afterwards everyone signs in again.
+ */
+function RestoreSection() {
+    const logout = useAuthStore((st) => st.logout);
+    const [token, setToken] = useState<string | null>(() => localStorage.getItem(RESTORE_KEY));
+    const [file, setFile] = useState<File | null>(null);
+    const [passphrase, setPassphrase] = useState('');
+    const [confirm, setConfirm] = useState('');
+    const [uploadPct, setUploadPct] = useState<number | null>(null);
+    const [showGuide, setShowGuide] = useState(false);
+
+    useEffect(() => {
+        const on = () => setToken(localStorage.getItem(RESTORE_KEY));
+        window.addEventListener('isp-restore-started', on);
+        return () => window.removeEventListener('isp-restore-started', on);
+    }, []);
+
+    const { data: guide } = useQuery({
+        queryKey: ['restore-guide'],
+        queryFn: async () => (await backupAPI.restoreGuide()).data.markdown as string,
+        enabled: showGuide,
+    });
+    const { data: job, error: jobError } = useQuery({
+        queryKey: ['restore-job', token],
+        queryFn: async () => (await backupAPI.restoreStatus(token!)).data,
+        enabled: !!token,
+        refetchInterval: (q) => ((q.state.data as any)?.state === 'running' ? 2000 : false),
+        retry: 1,
+    });
+    useEffect(() => {
+        // A token from an old, cleaned-up restore: forget it.
+        if ((jobError as any)?.response?.status === 404) { localStorage.removeItem(RESTORE_KEY); setToken(null); }
+    }, [jobError]);
+
+    const upload = useMutation({
+        mutationFn: () => backupAPI.restoreUpload(file!, passphrase, confirm, setUploadPct),
+        onSuccess: (r) => { setUploadPct(null); setFile(null); setPassphrase(''); setConfirm(''); startedRestore(r.data.token); },
+        onError: (err: any) => { setUploadPct(null); toast.error(err?.response?.data?.error || getErrorMessage(err, 'Upload failed')); },
+    });
+    const removeExtracted = useMutation({
+        mutationFn: () => backupAPI.removeRestoreExtracted(token!),
+        onSuccess: () => toast.success('Extracted secrets deleted'),
+        onError: (err: any) => toast.error(err?.response?.data?.error || 'Sign in again first, then retry'),
+    });
+    const dismiss = () => { localStorage.removeItem(RESTORE_KEY); setToken(null); };
+    const downloadGuide = async () => {
+        try { downloadBlob((await backupAPI.downloadRestoreGuide()).data, 'HOW-TO-RESTORE.md'); }
+        catch (err: any) { toast.error(getErrorMessage(err, 'Download failed')); }
+    };
+
+    const running = upload.isPending || job?.state === 'running';
+    const stepIndex = upload.isPending ? 0 : Math.max(0, STEPS.indexOf(job?.step));
+    const extractedDir: string = job?.extracted || '';
+
+    return (
+        <div className={CARD}>
+            <h3 className="text-lg font-bold mb-1 flex items-center gap-2"><RotateCcw className="h-5 w-5" /> Restore from a backup</h3>
+            <p className="text-sm text-muted-foreground mb-3">
+                Brings the system back from one of the nightly backups, on this server or on a freshly installed one (for a new
+                server, deploy it first and sign in with the admin you created; the restore brings back your real accounts).
+                Every backup also has these steps inside it as <span className="font-mono text-xs">RESTORE.md</span>.
+            </p>
+            <div className="flex flex-wrap gap-2 mb-4">
+                <button onClick={() => setShowGuide(!showGuide)} className={cn(BTN, 'border')}>
+                    <BookOpen className="h-4 w-4" /> {showGuide ? 'Hide' : 'Read'} the restore guide
+                </button>
+                <button onClick={downloadGuide} className={cn(BTN, 'border')}><Download className="h-4 w-4" /> Download the guide</button>
+            </div>
+            {showGuide && (
+                <pre className="mb-4 max-h-[28rem] overflow-auto whitespace-pre-wrap rounded-lg bg-secondary p-3 text-[12.5px] leading-relaxed">
+                    {guide ?? 'Loading…'}
+                </pre>
+            )}
+
+            {token && job ? (
+                <div className="rounded-lg border p-3 text-sm">
+                    <p className="font-semibold mb-2">
+                        {job.state === 'running' && <><Loader2 className="inline h-4 w-4 animate-spin mr-1" />Restoring {job.filename}…</>}
+                        {job.state === 'done' && <span className="text-ok"><CheckCircle2 className="inline h-4 w-4 mr-1" />Restore complete</span>}
+                        {job.state === 'failed' && <span className="text-bad"><XCircle className="inline h-4 w-4 mr-1" />Restore failed</span>}
+                    </p>
+                    <ol className="mb-3 space-y-1">
+                        {STEPS.slice(1).map((st, i) => {
+                            const idx = i + 1;
+                            const done = job.state === 'done' || idx < stepIndex;
+                            const current = job.state === 'running' && idx === stepIndex;
+                            return (
+                                <li key={st} className={cn('flex items-center gap-2', !done && !current && 'text-muted-foreground')}>
+                                    {done ? <CheckCircle2 className="h-4 w-4 text-ok" /> : current ? <Loader2 className="h-4 w-4 animate-spin" />
+                                        : job.state === 'failed' && idx === stepIndex ? <XCircle className="h-4 w-4 text-bad" /> : <span className="inline-block h-4 w-4" />}
+                                    {st}
+                                </li>
+                            );
+                        })}
+                    </ol>
+                    {job.state === 'running' && (
+                        <p className="text-muted-foreground">The system is in maintenance mode until this finishes: the portal and payments pause for a few minutes. You can leave this page; it picks up again when you come back.</p>
+                    )}
+                    {job.state === 'failed' && <p className="text-bad mb-2">{job.error}</p>}
+                    {job.state === 'done' && (
+                        <div className="space-y-2">
+                            <p>Your data is back. The staff accounts are now the ones from the backup, so <b>sign in again</b> with your usual login.</p>
+                            {extractedDir && (
+                                <div className="rounded-lg bg-warn-bg p-3 space-y-2">
+                                    <p><b>On a new server:</b> the backup's keys and router configs were saved on the server. Copy the keys into
+                                        <span className="font-mono text-xs"> .env.prod</span> (guide step 5) from the project folder on the server:</p>
+                                    <CopyLine text={`docker compose cp backend:${extractedDir}/secrets/env ./env.from-backup`} />
+                                    <p>Then delete that folder: it holds passwords.</p>
+                                    <button onClick={() => removeExtracted.mutate()} disabled={removeExtracted.isPending} className={cn(BTN, 'border bg-card')}>
+                                        <Trash2 className="h-4 w-4" /> Delete the extracted secrets
+                                    </button>
+                                </div>
+                            )}
+                            <button onClick={() => { dismiss(); logout(); window.location.href = '/login'; }} className={cn(BTN, 'bg-primary text-primary-foreground')}>
+                                Sign in again
+                            </button>
+                        </div>
+                    )}
+                    {job.log && (
+                        <details className="mt-3">
+                            <summary className="cursor-pointer text-xs text-muted-foreground">Details</summary>
+                            <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap rounded bg-secondary p-2 text-[11.5px]">{job.log}</pre>
+                        </details>
+                    )}
+                    {job.state === 'failed' && <button onClick={dismiss} className={cn(BTN, 'border mt-3')}>Try again</button>}
+                </div>
+            ) : (
+                <div className="space-y-3 text-sm">
+                    <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-dashed p-4 hover:bg-secondary">
+                        <FileUp className="h-5 w-5 text-muted-foreground" />
+                        <span className="flex-1">{file ? <><b>{file.name}</b> · {bytes(file.size)}</> : 'Upload a backup file (.tar.gz.enc or .tar.gz)'}</span>
+                        <input type="file" className="hidden" accept=".enc,.gz,.tgz" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+                    </label>
+                    {file && (
+                        <>
+                            {file.name.endsWith('.enc') && (
+                                <div>
+                                    <label className="block font-medium mb-1">Backup passphrase</label>
+                                    <input type="password" className={INPUT} value={passphrase} onChange={(e) => setPassphrase(e.target.value)}
+                                        placeholder="Leave blank to use the one saved on this server" autoComplete="off" />
+                                </div>
+                            )}
+                            <div className="rounded-lg bg-bad-bg p-3 text-bad">
+                                <TriangleAlert className="inline h-4 w-4 mr-1" />
+                                This <b>replaces everything</b> in the current database (customers, payments, settings, staff accounts) with the
+                                backup's contents. Make a fresh backup first if this server has data you want to keep.
+                            </div>
+                            <div>
+                                <label className="block font-medium mb-1">Type RESTORE to confirm</label>
+                                <input className={INPUT} value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder="RESTORE" />
+                            </div>
+                            <button onClick={() => upload.mutate()} disabled={running || confirm.trim().toUpperCase() !== 'RESTORE'}
+                                className={cn(BTN, 'bg-primary text-primary-foreground')}>
+                                {upload.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
+                                {upload.isPending ? `Uploading… ${uploadPct ?? 0}%` : 'Upload and restore'}
+                            </button>
+                        </>
+                    )}
+                </div>
+            )}
+        </div>
+    );
+}
+
 function CopyLine({ text }: { text: string }) {
     return (
         <div className="flex items-start gap-2 rounded-lg bg-secondary px-3 py-2 font-mono text-[12.5px]">
@@ -633,8 +831,8 @@ function MigrationSection() {
                     <span className="text-muted-foreground">Something wrong? </span><span className="font-mono text-xs">./migrate_host.sh rollback NEW_HOST USER</span></li>
             </ol>
             <p className="mt-3 text-sm text-muted-foreground">
-                If the old server is gone: deploy a fresh host, copy a backup from Google Drive onto it and run{' '}
-                <span className="font-mono text-xs">python manage.py restore_backup FILE</span> (see DEPLOY.md).
+                If the old server is gone: deploy a fresh host, sign in, and use <b>Restore from a backup</b> above with a file
+                from Google Drive or the NAS (or <span className="font-mono text-xs">python manage.py restore_backup FILE</span>, see the guide).
             </p>
 
             <div className="mt-4 flex items-center gap-3">

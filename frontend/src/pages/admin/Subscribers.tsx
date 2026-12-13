@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
 import {
     ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpDown, Eye, Filter, Loader2, MapPin,
-    MoreHorizontal, Package, Pencil, Plus, RefreshCw, Search, Upload, X, Zap, Layers, MessageSquare,
+    MoreHorizontal, Package, Pencil, Plus, RefreshCw, Search, Upload, X, Zap, Layers, MessageSquare, CalendarPlus,
 } from 'lucide-react';
 import { adminAPI, billingAPI } from '../../services/api';
 import { useAuthStore } from '../../store/authStore';
@@ -12,6 +12,7 @@ import { useSites } from '../../hooks/useSites';
 import SubscriberDetailModal from '../../components/SubscriberDetailModal';
 import ExportMenu from '../../components/ExportMenu';
 import SendMessageDialog from '../../components/SendMessageDialog';
+import CompensateDialog from '../../components/CompensateDialog';
 import {
     DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from '../../components/ui/dropdown-menu';
@@ -88,6 +89,8 @@ export default function Subscribers() {
     const [bulkBusy, setBulkBusy] = useState<'stk' | 'renew' | null>(null);
     // SMS/WhatsApp reminder dialog for the selection.
     const [reminderOpen, setReminderOpen] = useState(false);
+    // Downtime compensation dialog (admin): ticked rows or all PPPoE customers.
+    const [compensateOpen, setCompensateOpen] = useState(false);
     // "Sort" menu: server-side sort by expiry or creation date ('' = default).
     const [sort, setSort] = useState('');
 
@@ -249,6 +252,11 @@ export default function Subscribers() {
                 subtitle={subtitle}
                 actions={
                     <>
+                        {isAdmin && (
+                            <button onClick={() => setCompensateOpen(true)} className={bandButtonClass}>
+                                <CalendarPlus className="h-[18px] w-[18px]" strokeWidth={1.8} /> Compensate
+                            </button>
+                        )}
                         <button onClick={() => navigate('/admin/settings?tab=bulk-import')} className={bandButtonClass}>
                             <Upload className="h-[18px] w-[18px]" strokeWidth={1.8} /> Import CSV
                         </button>
@@ -540,6 +548,14 @@ export default function Subscribers() {
                                 {bulkBusy === 'renew' ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
                                 Renew
                             </button>}
+                            {isAdmin && (
+                                <button
+                                    onClick={() => setCompensateOpen(true)}
+                                    className="flex h-10 items-center gap-2 rounded-full border border-white/25 px-4 text-[14px] font-semibold hover:bg-white/10"
+                                >
+                                    <CalendarPlus className="h-4 w-4" /> Add days
+                                </button>
+                            )}
                             {canRemind && (
                                 <button
                                     onClick={() => setReminderOpen(true)}
@@ -604,6 +620,14 @@ export default function Subscribers() {
                     ids={selectedRows.map((r) => r.id)}
                     onClose={() => setReminderOpen(false)}
                     onSent={() => { setReminderOpen(false); setSelected({}); }}
+                />
+            )}
+
+            {compensateOpen && (
+                <CompensateDialog
+                    ids={selectedRows.map((r) => r.id)}
+                    onClose={() => setCompensateOpen(false)}
+                    onDone={() => { setCompensateOpen(false); setSelected({}); refreshLists(); }}
                 />
             )}
 

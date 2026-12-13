@@ -14,6 +14,7 @@ import {
     Zap,
     ChevronDown,
     UsersRound,
+    UserPlus,
     Radio,
     Package,
     Database,
@@ -32,6 +33,8 @@ import {
     Moon,
     Sun,
     MessageSquare,
+    MapPin,
+    Gauge,
 } from 'lucide-react';
 import { useSiteSettings } from '../hooks/useSiteSettings';
 import AccountModal from './AccountModal';
@@ -83,6 +86,7 @@ export default function AdminLayout() {
         { name: 'Subscribers', href: '/admin/subscribers', icon: Users },
         { name: 'Online', href: '/admin/online-users', icon: Radio, roles: ['admin', 'technician'] },
         { name: 'Network', href: '/admin/mikrotik', icon: RouterIcon, roles: ['admin', 'technician'] },
+        { name: 'Customer Routers', href: '/admin/cpe-devices', icon: Wifi, roles: ['admin', 'technician'] },
         { name: 'Vouchers', href: '/admin/vouchers', icon: Ticket, roles: ['admin', 'sales'] },
         { name: 'Plans', href: '/admin/billing-plans', icon: Package, roles: ['admin'] },
         { name: 'Payments', href: '/admin/payments', icon: CreditCard, roles: ['admin'] },
@@ -90,12 +94,14 @@ export default function AdminLayout() {
         { name: 'Loyalty', href: '/admin/loyalty', icon: Gift, roles: ['admin', 'sales'] },
         { name: 'Reports', href: '/admin/reports', icon: LineChart, roles: ['admin', 'sales'] },
         { name: 'Data Usage', href: '/admin/data-usage', icon: Database },
+        { name: 'Hotspot Spots', href: '/admin/hotspot-locations', icon: MapPin, roles: ['admin', 'sales', 'technician'] },
         { name: 'Network Ops', href: '/admin/network-ops', icon: Activity, roles: ['admin', 'technician'] },
         { name: 'Accounting', href: '/admin/accounting', icon: Wallet, roles: ['admin', 'sales'] },
         { name: 'Inventory', href: '/admin/inventory', icon: Boxes },
         { name: 'Messages', href: '/admin/messages', icon: MessageSquare, roles: ['admin'] },
         { name: 'Settings', href: '/admin/settings', icon: Settings, roles: ['admin'] },
         // Superadmins only (empty role list, so only the superuser bypass passes).
+        { name: 'Load Test', href: '/admin/load-test', icon: Gauge, roles: [] as string[] },
         { name: 'Logs', href: '/admin/logs', icon: ScrollText, roles: [] as string[] },
     ];
     const canSee = (roles?: string[]) => !roles || user?.is_superuser || roles.includes(user?.role || '');
@@ -112,6 +118,8 @@ export default function AdminLayout() {
     const allQuickActions = [
         { name: 'Generate Vouchers', icon: Ticket, href: '/admin/vouchers', roles: ['admin', 'sales'] },
         { name: 'Manage Subscribers', icon: UsersRound, href: '/admin/subscribers' },
+        // Every staff role registers customers (no self-registration).
+        { name: 'Register Customer', icon: UserPlus, href: '/admin/settings?tab=manual' },
         { name: 'Add / Provision Router', icon: RouterIcon, href: '/admin/mikrotik', roles: ['admin', 'technician'] },
     ];
     const quickActions = allQuickActions.filter(item => canSee(item.roles));

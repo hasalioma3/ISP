@@ -31,6 +31,12 @@ app.conf.beat_schedule = {
         'task': 'apps.payments.tasks.cleanup_pending_payments',
         'schedule': crontab(minute='*/30'),  # Run every 30 minutes
     },
+    # Which access point each Wi-Fi device is on (network.AccessPoint), for
+    # placing hotspot sales/usage at a spot. Does nothing without any.
+    'poll-access-points': {
+        'task': 'apps.network.tasks.poll_access_points',
+        'schedule': crontab(minute='*'),
+    },
     'collect-usage-statistics': {
         'task': 'apps.network.tasks.collect_usage_statistics',
         'schedule': timedelta(seconds=USAGE_POLL_SECONDS),
@@ -52,6 +58,12 @@ app.conf.beat_schedule = {
         # Hourly; the task itself only sends in the hour chosen under
         # Settings -> Notifications -> Renewal reminders.
         'schedule': crontab(minute=0),
+    },
+    # TR-069 devices: which customer routers GenieACS has heard from, and
+    # when (online = informed within the hour).
+    'sync-cpe-devices': {
+        'task': 'apps.tr069.tasks.sync_cpe_devices',
+        'schedule': crontab(minute='*/5'),
     },
     'scheduled-backup': {
         'task': 'apps.backups.tasks.scheduled_backup',

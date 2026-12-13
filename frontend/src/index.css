@@ -53,6 +53,18 @@
 
     --sv-bg: #F4F1EA;
     --sv-surface: #FFFFFF;
+    /* Categorical series for multi-series charts (income per site), fixed
+       order. Validated (dataviz validate_palette.js) against this surface:
+       CVD-adjacent dE >= 9.1, normal-vision >= 19.6; three slots sit under
+       3:1 here, so these charts always carry a legend with values and a
+       table. --sv-series-other is the neutral "Other" fold. */
+    --sv-series-1: #2a78d6;
+    --sv-series-2: #eb6834;
+    --sv-series-3: #1baf7a;
+    --sv-series-4: #eda100;
+    --sv-series-5: #e87ba4;
+    --sv-series-6: #008300;
+    --sv-series-other: #b9b4a6;
     --sv-surface2: #FBF9F4;
     --sv-border: #E9E3D6;
     --sv-border-soft: #F1ECE2;
@@ -125,6 +137,14 @@
 
     --sv-bg: #0E1712;
     --sv-surface: #15211A;
+    /* Same hues stepped for the dark surface (validated: all >= 3:1). */
+    --sv-series-1: #3987e5;
+    --sv-series-2: #d95926;
+    --sv-series-3: #199e70;
+    --sv-series-4: #c98500;
+    --sv-series-5: #d55181;
+    --sv-series-6: #0ca30c;
+    --sv-series-other: #5d6b61;
     --sv-surface2: #1A281F;
     --sv-border: #263629;
     --sv-border-soft: #1F2E23;

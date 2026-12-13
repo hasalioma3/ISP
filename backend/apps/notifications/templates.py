@@ -21,6 +21,20 @@ COMMON = {
 
 # key -> (label, default body, extra placeholders)
 DEFAULTS = {
+    'welcome': (
+        'Welcome message (new account)',
+        'Welcome to our network, {first_name}! {login_details} Contact us anytime if you need help getting connected.',
+        {'login_details': '"Your login: <username> / <password>" -- empty when there is no password to send',
+         'password': 'The new password or voucher code (may be empty)'},
+    ),
+    'login_details': (
+        'Login details (account created by staff)',
+        'Welcome to {company}, {first_name}! Your internet account is ready. {login_details} '
+        'Keep these details private. For help call {support_phone}.',
+        {'login_details': 'Portal address and login, plus the PPPoE (or hotspot) login for the router',
+         'portal_url': 'Customer portal address', 'password': 'The account password',
+         'pppoe_username': 'PPPoE username (empty if not PPPoE)'},
+    ),
     'payment_confirmation': (
         'Payment received (plan activated)',
         'Payment of KES {amount} received. Your {plan} plan is now active until {expiry}.',
@@ -31,6 +45,13 @@ DEFAULTS = {
         'Payment of KES {amount} received and credited to your account balance (KES {balance}). '
         'Contact us to activate a plan.',
         {'amount': 'Amount paid', 'balance': 'New account balance'},
+    ),
+    'auto_renewed': (
+        'Plan renewed from balance',
+        'Your {plan} plan has been renewed automatically from your account balance (KES {amount}) '
+        'and is active until {expiry}. Balance left: KES {balance}.',
+        {'plan': 'Plan name', 'amount': 'Amount taken from balance', 'expiry': 'New expiry',
+         'balance': 'Balance left'},
     ),
     'subscription_extended': (
         'Plan extended by staff',

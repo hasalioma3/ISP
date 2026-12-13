@@ -11,4 +11,10 @@ urlpatterns = [
     path('migration-check/', views.MigrationCheckView.as_view(), name='backup-migration-check'),
     path('<int:pk>/', views.BackupDetailView.as_view(), name='backup-detail'),
     path('<int:pk>/upload/', views.BackupUploadView.as_view(), name='backup-upload'),
+    path('<int:pk>/restore/', views.BackupRestoreView.as_view(), name='backup-restore'),
+    path('restore-guide/', views.RestoreGuideView.as_view(), name='backup-restore-guide'),
+    # Under /restore/ so MaintenanceMiddleware lets them through mid-restore.
+    path('restore/', views.RestoreUploadView.as_view(), name='backup-restore-upload'),
+    path('restore/<str:token>/', views.RestoreStatusView.as_view(), name='backup-restore-status'),
+    path('restore/<str:token>/extracted/', views.RestoreExtractedView.as_view(), name='backup-restore-extracted'),
 ]

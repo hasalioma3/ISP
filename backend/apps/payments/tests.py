@@ -254,6 +254,32 @@ class AssignOpenPaymentTests(TestCase):
         self.assign(p, self.alice, self.plan)
         self.assertEqual(self.assign(p, self.bob).status_code, 400)
 
+    def test_router_unreachable_still_records_the_paid_plan(self):
+        # A down router used to roll the whole assignment back with a 502,
+        # so a paying customer couldn't be recorded at all.
+        from unittest.mock import patch
+        from apps.billing.models import Subscription
+        p = self.payment()
+        with patch('apps.billing.signals.network_automation.activate_customer',
+                   side_effect=Exception('Citrix 210: timed out')), \
+                patch('apps.billing.tasks.retry_subscription_activation.delay') as retry, \
+                self.captureOnCommitCallbacks(execute=True):
+            res = self.assign(p, self.alice, self.plan)
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertIn("couldn't be reached", res.data['message'])
+        sub = Subscription.objects.get()
+        self.assertEqual((sub.customer, sub.status), (self.alice, 'active'))
+        retry.assert_called_once_with(sub.pk)
+        p.refresh_from_db()
+        self.assertEqual(p.status, 'activated')
+
+    def test_outside_a_payment_a_router_failure_still_fails(self):
+        from unittest.mock import patch
+        from apps.billing.services import apply_subscription
+        with patch('apps.billing.signals.network_automation.activate_customer', side_effect=Exception('down')), \
+                self.assertRaisesRegex(Exception, 'down'):
+            apply_subscription(self.alice, self.plan)
+
 
 
 class TillAutoMatchRulesTests(TestCase):
@@ -316,6 +342,72 @@ class TillAutoMatchRulesTests(TestCase):
         self.assertTrue(row['needs_assignment'])
         self.assertIsNone(row['used_for'])
         self.assertEqual(data['unassigned'], 1)
+
+
+class LinkPayerPhoneOnAssignTests(TestCase):
+    """Assign can save the paying number (checked against Safaricom's hash)
+    as the customer's primary or secondary phone; later payments from it
+    then match that customer automatically."""
+    # Same fixtures as AssignOpenPaymentTests, without re-running its tests.
+    setUp = AssignOpenPaymentTests.setUp
+
+    def assign_linking(self, payment, customer, number, slot='secondary'):
+        return self.client.post(f'/api/payments/c2b/{payment.id}/assign/',
+                                {'customer_id': customer.id, 'link_phone': number, 'phone_slot': slot}, format='json')
+
+    def paid_from(self, number, code='TILL1'):
+        from apps.payments.services.phone_hash import hash_phone
+        return C2BPayment.objects.create(transaction_id=code, amount=20, msisdn=hash_phone(number), raw_data={})
+
+    def test_matching_number_is_saved_as_secondary_and_next_payment_matches(self):
+        from apps.payments.services.payment_processor import payment_processor
+        from apps.payments.services.phone_hash import hash_phone
+        self.alice.phone_number = '0711000001'
+        self.alice.save()
+        res = self.assign_linking(self.paid_from('0722 333 444'), self.alice, '722333444')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertIn('secondary phone', res.data['message'])
+        self.alice.refresh_from_db()
+        self.assertEqual(self.alice.phone_number, '0711000001')
+        self.assertEqual(self.alice.secondary_phone_number, '0722333444')
+
+        result = payment_processor.process_c2b_confirmation({
+            'TransID': 'TILL2', 'TransAmount': '5.00', 'MSISDN': hash_phone('0722333444'), 'BillRefNumber': '',
+        })
+        self.assertEqual(result['payment'].matched_customer, self.alice)
+
+    def test_wrong_number_is_refused_and_nothing_is_assigned(self):
+        p = self.paid_from('0722333444')
+        res = self.assign_linking(p, self.alice, '0799999999')
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("isn't the number", res.data['error'])
+        p.refresh_from_db()
+        self.assertIsNone(p.matched_customer)
+        self.alice.refresh_from_db()
+        self.assertEqual(self.alice.account_balance, 0)
+        self.assertEqual(self.alice.secondary_phone_number, '')
+
+    def test_primary_slot_keeps_the_old_number_as_secondary(self):
+        self.alice.phone_number = '0711000001'
+        self.alice.save()
+        res = self.assign_linking(self.paid_from('0722333444'), self.alice, '0722333444', slot='primary')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.alice.refresh_from_db()
+        self.assertEqual(self.alice.phone_number, '0722333444')
+        self.assertEqual(self.alice.secondary_phone_number, '0711000001')
+
+    def test_secondary_number_is_editable_and_validated(self):
+        url = f'/api/customers/subscribers/{self.alice.id}/'
+        self.assertEqual(self.client.patch(url, {'secondary_phone_number': '123'}, format='json').status_code, 400)
+        self.alice.phone_number = '0711000001'
+        self.alice.save()
+        res = self.client.patch(url, {'secondary_phone_number': '254711000001'}, format='json')
+        self.assertEqual(res.status_code, 400)
+        res = self.client.patch(url, {'secondary_phone_number': '722 333 444'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.alice.refresh_from_db()
+        self.assertEqual(self.alice.secondary_phone_number, '0722333444')
+        self.assertTrue(self.alice.secondary_phone_hash)
 
 
 class AssignOfferMatchesEndpointTests(TestCase):
