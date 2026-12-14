@@ -436,6 +436,13 @@ class OnlineUsersView(APIView):
         active_subs = {}
         for sub in Subscription.objects.filter(customer_id__in=customer_ids, status='active').order_by('created_at'):
             active_subs[sub.customer_id] = sub  # latest active wins
+        # For a row with no current plan: the plan they last had and when it
+        # ended, so "online without a plan" can be told apart from "never
+        # had one" (cut_off_unpaid_hotspot_sessions logs such devices off).
+        last_subs = {}
+        for sub in (Subscription.objects.filter(customer_id__in=customer_ids - set(active_subs))
+                    .select_related('plan').order_by('expiry_date')):
+            last_subs[sub.customer_id] = sub
         GB = 1024 ** 3
 
         def totals(qs, key):
@@ -454,6 +461,7 @@ class OnlineUsersView(APIView):
         for s in sessions:
             customer = s.customer
             subscription = active_subs.get(customer.id)
+            last = last_subs.get(customer.id)
             transaction = Transaction.objects.filter(
                 customer=customer, status='completed'
             ).order_by('-created_at').first()
@@ -475,6 +483,9 @@ class OnlineUsersView(APIView):
                 'type': s.session_type,
                 'created_on': subscription.start_date if subscription else None,
                 'expires_on': subscription.expiry_date if subscription else None,
+                'last_plan_name': last.plan.name if last and last.plan_id else None,
+                'last_plan_ended': last.expiry_date if last else None,
+                'customer_username': customer.username,
                 'method': method,
                 'router': s.router.name,
                 # The usage poll can't refresh (or drop) sessions on a router

@@ -124,7 +124,20 @@ export default function OnlineUsers() {
                             ) : filtered.map((u: any) => (
                                 <tr key={u.session_id} className="hover:bg-secondary">
                                     <td className="px-6 py-4 text-sm font-medium text-primary">{u.username}</td>
-                                    <td className="px-6 py-4 text-sm text-foreground">{u.plan_name}</td>
+                                    <td className="px-6 py-4 text-sm text-foreground">
+                                        {u.plan_name && u.plan_name !== '-' ? u.plan_name : (
+                                            // Online with no current plan: show what they last had. These
+                                            // are logged off within 5 minutes by the unpaid-session sweep.
+                                            <span className="text-bad" title={`Account: ${u.customer_username}`}>
+                                                No plan
+                                                <span className="block text-xs text-muted-foreground">
+                                                    {u.last_plan_name
+                                                        ? `${u.last_plan_name}, ended ${new Date(u.last_plan_ended).toLocaleString('en-GB', { timeZone: 'Africa/Nairobi', dateStyle: 'medium', timeStyle: 'short' })}`
+                                                        : 'never had one'} · {u.customer_username}
+                                                </span>
+                                            </span>
+                                        )}
+                                    </td>
                                     <td className="px-6 py-4 text-sm uppercase text-muted-foreground">{u.type}</td>
                                     <td className="px-6 py-4 text-sm text-muted-foreground">
                                         {u.created_on ? format(new Date(u.created_on), 'd MMM yyyy HH:mm') : '-'}

@@ -350,6 +350,17 @@ def reconcile_customer_statuses():
     return Customer.objects.filter(id__in=live, is_staff=False).exclude(status='active').update(status='active')
 
 
+def renews_from_balance(plan):
+    """
+    Whether a subscription on `plan` may auto-renew from balance at expiry.
+    Only plans that cost money: a free plan (KES 0, e.g. a hotspot promo
+    voucher) or a promo plan is a one-off -- "the balance covers KES 0" is
+    always true, so without this check every promo voucher renewed itself
+    for free, day after day. Retired plans don't renew either.
+    """
+    return bool(plan and plan.is_active and not plan.is_promo and plan.price > 0)
+
+
 def auto_renew_from_balance(subscription):
     """
     Renew an active subscription that has just run out, paid from the
@@ -383,7 +394,7 @@ def auto_renew_from_balance(subscription):
     from apps.network.services.network_automation import is_load_test_customer
 
     plan = subscription.plan
-    if not plan or not plan.is_active or subscription.is_trial:
+    if not renews_from_balance(plan) or subscription.is_trial:
         return None
     now = timezone.now()
     with deferrable_activation(), db_transaction.atomic():

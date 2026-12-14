@@ -2031,3 +2031,76 @@ class RouterDeleteTests(TestCase):
 			resp = self.client.delete(f'/api/network/routers/{self.router.pk}/')
 		self.assertEqual(resp.status_code, 409)
 		self.assertIn('Try again', resp.data['error'])
+
+
+class UnpaidHotspotSweepTests(TestCase):
+	"""Hotspot devices online with no live plan are logged off; paying ones are left alone."""
+	MAC = 'EA:05:AB:CA:FB:00'
+
+	def setUp(self):
+		from apps.network.models import Router
+		with patch('apps.billing.signals.sync_plan_to_routers.delay'):
+			self.plan = BillingPlan.objects.create(name='1 Day', service_type='hotspot', download_speed=5,
+												   upload_speed=5, price='50.00', mikrotik_profile='day')
+		self.router = Router.objects.create(name='Citrix', ip_address='10.0.0.1', username='u', password='p',
+											is_online=True)
+		self.customer = Customer.objects.create(username='0711000000_FB00', service_type='hotspot',
+												hotspot_mac_address=self.MAC)
+		# Creating the expired fixture subscriptions fires the expiry signal.
+		suspend = patch('apps.billing.signals.network_automation.suspend_customer', return_value={'success': True})
+		self.addCleanup(suspend.stop)
+		suspend.start()
+		mt = patch('apps.network.tasks.MikroTikService')
+		self.addCleanup(mt.stop)
+		self.mt = mt.start().return_value
+		for name in ('disable_hotspot_user', 'set_hotspot_mac_user', 'remove_hotspot_cookie',
+					 'disconnect_hotspot_session', 'disconnect_hotspot_by_mac'):
+			getattr(self.mt, name).return_value = {'success': True}
+
+	def session(self):
+		from apps.network.models import ActiveSession
+		return ActiveSession.objects.create(router=self.router, customer=self.customer, session_id='*1',
+											session_type='hotspot', username=self.MAC, mac_address=self.MAC,
+											ip_address='10.5.50.20', start_time=timezone.now())
+
+	def sub(self, ended_minutes_ago, status='expired'):
+		Subscription.objects.create(customer=self.customer, plan=self.plan, status=status,
+									expiry_date=timezone.now() - timedelta(minutes=ended_minutes_ago))
+
+	def run_sweep(self):
+		from apps.network.tasks import cut_off_unpaid_hotspot_sessions
+		with patch('apps.customers.signals.network_automation.activate_customer'), \
+			 patch('apps.billing.signals.network_automation.activate_customer'):
+			return cut_off_unpaid_hotspot_sessions()
+
+	def test_expired_days_ago_is_cut_off(self):
+		from apps.network.models import ActiveSession
+		self.sub(ended_minutes_ago=3 * 24 * 60)
+		self.session()
+		self.assertEqual(self.run_sweep(), 1)
+		self.mt.set_hotspot_mac_user.assert_called_with(self.MAC, 'default', disabled=True)
+		self.mt.disconnect_hotspot_by_mac.assert_called_with(self.MAC)
+		self.assertFalse(ActiveSession.objects.exists())
+
+	def test_live_plan_on_any_account_with_the_mac_is_left_alone(self):
+		self.sub(ended_minutes_ago=3 * 24 * 60)
+		other = Customer.objects.create(username='0722000000_FB00', service_type='hotspot', hotspot_mac_address=self.MAC)
+		with patch('apps.billing.signals.network_automation.activate_customer'):
+			Subscription.objects.create(customer=other, plan=self.plan, status='active',
+										expiry_date=timezone.now() + timedelta(hours=5))
+		self.session()
+		self.assertEqual(self.run_sweep(), 0)
+		self.mt.disconnect_hotspot_session.assert_not_called()
+
+	def test_just_expired_is_left_to_the_normal_expiry_run(self):
+		self.sub(ended_minutes_ago=2)
+		self.session()
+		self.assertEqual(self.run_sweep(), 0)
+
+	def test_offline_router_is_skipped(self):
+		self.sub(ended_minutes_ago=3 * 24 * 60)
+		self.router.is_online = False
+		self.router.save()
+		self.session()
+		with patch('apps.network.tasks.router_status.known_offline', return_value=True):
+			self.assertEqual(self.run_sweep(), 0)

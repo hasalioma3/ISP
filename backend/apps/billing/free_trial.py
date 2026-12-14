@@ -184,3 +184,57 @@ class FreeTrialSettingsView(APIView):
                             status=status.HTTP_400_BAD_REQUEST)
         cfg.save()
         return Response(self._payload(cfg))
+
+
+class FreeTrialUsesView(APIView):
+    """
+    GET ?page=&search=&start_date=&end_date= -- everyone who took a free
+    trial, newest first, 20 per page (admin). `bought_after` says whether
+    that account paid for a package (STK/till/cash, not balance re-use) at
+    or after the trial -- i.e. whether the trial turned into a sale.
+    Dates are Nairobi calendar days, both ends inclusive.
+    """
+    permission_classes = [RoleAllowed('admin')]
+    PAGE_SIZE = 20
+
+    def get(self, request):
+        from datetime import date
+        from django.db.models import Exists, OuterRef
+        from apps.billing.models import Transaction
+
+        params = request.query_params
+        uses = FreeTrialUse.objects.select_related('customer').annotate(
+            bought_after=Exists(Transaction.objects.filter(
+                customer=OuterRef('customer'), status='completed', created_at__gte=OuterRef('created_at'),
+            ).exclude(payment_method='balance')),
+        )
+        search = (params.get('search') or '').strip()
+        if search:
+            uses = uses.filter(Q(phone_number__icontains=search) | Q(mac_address__icontains=search)
+                               | Q(customer__username__icontains=search))
+        for key, lookup in (('start_date', 'created_at__date__gte'), ('end_date', 'created_at__date__lte')):
+            try:
+                if params.get(key):
+                    uses = uses.filter(**{lookup: date.fromisoformat(params[key])})
+            except ValueError:
+                return Response({'error': f'{key} must be a date like 2026-12-01.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        total = uses.count()
+        bought = uses.filter(bought_after=True).count()
+        try:
+            page = max(1, int(params.get('page') or 1))
+        except ValueError:
+            page = 1
+        rows = uses.order_by('-created_at')[(page - 1) * self.PAGE_SIZE: page * self.PAGE_SIZE]
+        return Response({
+            'count': total,
+            'bought_after': bought,
+            'page': page,
+            'pages': max(1, -(-total // self.PAGE_SIZE)),
+            'results': [{
+                'id': u.pk, 'when': u.created_at, 'phone_number': u.phone_number, 'mac_address': u.mac_address,
+                'minutes': u.minutes, 'customer_id': u.customer_id,
+                'customer': u.customer.username if u.customer_id else None,
+                'bought_after': u.bought_after,
+            } for u in rows],
+        })

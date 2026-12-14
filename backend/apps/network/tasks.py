@@ -922,3 +922,82 @@ def run_load_test(test_id):
     """Run one load test end to end (services/loadtest.py)."""
     from apps.network.services import loadtest
     loadtest.run(test_id)
+
+
+UNPAID_SWEEP_GRACE_MINUTES = 10
+
+
+def _has_live_hotspot_plan(session, now):
+    """Does any account behind this session -- its matched customer, an
+    account with its username, or one holding its MAC -- have a live plan?"""
+    from apps.customers.models import Customer
+    macs = {m.upper() for m in (session.mac_address, session.username if ':' in (session.username or '') else None) if m}
+    accounts = Customer.objects.filter(
+        Q(pk=session.customer_id) | Q(username=session.username) | Q(hotspot_mac_address__in=macs)
+    )
+    return Subscription.objects.filter(customer__in=accounts, status='active', expiry_date__gt=now).exists()
+
+
+@shared_task
+def cut_off_unpaid_hotspot_sessions():
+    """
+    Safety net: log off hotspot devices that are online with no paid plan.
+
+    Expiry suspends a customer on the routers once (billing/signals.py), and
+    a failure there -- the router unreachable at that moment, e.g. a remote
+    site whose WireGuard tunnel had dropped -- is only logged. The device's
+    roaming MAC login (a hotspot user named after the MAC) then stayed
+    enabled, and it kept reconnecting for free: the "no plan" rows on the
+    Online Users page, people whose plan had ended days before. Suspension
+    also only covered the customer's *current* MAC and their username's
+    cookies, so a device whose MAC had since moved to another account was
+    missed the same way.
+
+    Every 5 minutes, for each hotspot session (ActiveSession, refreshed by
+    the usage poll) on a router that is reachable: if no account behind it
+    has a live plan (_has_live_hotspot_plan) and the last plan ended more
+    than UNPAID_SWEEP_GRACE_MINUTES ago (leaves the normal expiry run and a
+    payment in flight alone), disable its login -- the username's user, the
+    MAC user and their cookies -- and disconnect it on that router. A device
+    that pays again is re-enabled by the normal activation. Load-test
+    customers are skipped. Returns how many sessions were cut off.
+    """
+    from datetime import timedelta
+    from apps.network.models import ActiveSession
+    from apps.network.services.network_automation import is_load_test_customer
+
+    now = timezone.now()
+    grace = now - timedelta(minutes=UNPAID_SWEEP_GRACE_MINUTES)
+    cut = 0
+    sessions = ActiveSession.objects.filter(session_type='hotspot').select_related('customer', 'router')
+    for session in sessions:
+        router, customer = session.router, session.customer
+        if not router or not router.is_active or router_status.known_offline(router):
+            continue
+        if customer is None or is_load_test_customer(customer) or _has_live_hotspot_plan(session, now):
+            continue
+        last = Subscription.objects.filter(customer=customer).order_by('-expiry_date').first()
+        if last and last.expiry_date > grace:
+            continue
+
+        mikrotik = MikroTikService(host=router.ip_address, username=router.username, password=router.password,
+                                   port=router.port, use_ssl=router.use_ssl)
+        mac = (session.mac_address or (session.username if ':' in (session.username or '') else '') or '').upper()
+        results = [mikrotik.disable_hotspot_user(session.username)]
+        if mac:
+            results.append(mikrotik.set_hotspot_mac_user(mac, 'default', disabled=True))
+            mikrotik.remove_hotspot_cookie(mac)
+        mikrotik.remove_hotspot_cookie(session.username)
+        results.append(mikrotik.disconnect_hotspot_session(session.username))
+        if mac:
+            mikrotik.disconnect_hotspot_by_mac(mac)
+        ended = timezone.localtime(last.expiry_date).strftime('%d %b %H:%M') if last else 'never had one'
+        if all(r.get('success') for r in results):
+            session.delete()
+            cut += 1
+            logger.warning(f"Cut off unpaid hotspot session {session.username} ({customer.username}) on "
+                           f"{router.name}: no live plan (last plan ended {ended})")
+        else:
+            errors = '; '.join(str(r.get('error')) for r in results if not r.get('success'))
+            logger.error(f"Could not cut off unpaid hotspot session {session.username} on {router.name}: {errors}")
+    return cut

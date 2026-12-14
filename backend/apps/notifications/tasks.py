@@ -177,7 +177,8 @@ def send_expiry_reminders(force=False):
             continue
         # Money on account covers it: renewed automatically at expiry
         # (auto_renew_from_balance), so no "please pay" message.
-        if (sub.status == 'active' and sub.plan.is_active
+        from apps.billing.services import renews_from_balance
+        if (sub.status == 'active' and renews_from_balance(sub.plan)
                 and sub.customer.account_balance >= sub.plan.price):
             continue
         if NotificationLog.objects.filter(

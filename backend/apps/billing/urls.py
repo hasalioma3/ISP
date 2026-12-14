@@ -1,7 +1,7 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from apps.billing import views
-from apps.billing.free_trial import FreeTrialSettingsView, FreeTrialView
+from apps.billing.free_trial import FreeTrialSettingsView, FreeTrialUsesView, FreeTrialView
 
 app_name = 'billing'
 
@@ -18,6 +18,7 @@ urlpatterns = [
     path('vouchers/redeem/', views.VoucherRedeemView.as_view(), name='voucher-redeem'),
     path('vouchers/<int:voucher_id>/send/', views.VoucherSendView.as_view(), name='voucher-send'),
     path('free-trial/', FreeTrialView.as_view(), name='free-trial'),
+    path('free-trial/uses/', FreeTrialUsesView.as_view(), name='free-trial-uses'),
     path('free-trial/settings/', FreeTrialSettingsView.as_view(), name='free-trial-settings'),
     path('manual-subscribe/', views.ManualSubscriptionView.as_view(), name='manual-subscribe'),
     path('purchase-quote/', views.PurchaseQuoteView.as_view(), name='purchase-quote'),

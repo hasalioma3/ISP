@@ -41,6 +41,12 @@ app.conf.beat_schedule = {
         'task': 'apps.network.tasks.collect_usage_statistics',
         'schedule': timedelta(seconds=USAGE_POLL_SECONDS),
     },
+    # Safety net for hotspot devices still online after their plan ended
+    # (a suspension that failed while the router was unreachable).
+    'cut-off-unpaid-hotspot-sessions': {
+        'task': 'apps.network.tasks.cut_off_unpaid_hotspot_sessions',
+        'schedule': crontab(minute='*/5'),
+    },
     'enforce-subscription-data-limits': {
         'task': 'apps.network.tasks.enforce_subscription_data_limits',
         'schedule': crontab(minute='*'),

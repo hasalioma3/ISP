@@ -319,6 +319,8 @@ export const adminAPI = {
     compensate: (data: { days: number; customer_ids?: number[]; all?: boolean; notify: boolean; reason?: string }) =>
         api.post('/customers/subscribers/compensate/', data),
     getFreeTrialSettings: () => api.get('/billing/free-trial/settings/'),
+    getFreeTrialUses: (params: { page?: number; search?: string; start_date?: string; end_date?: string }) =>
+        api.get('/billing/free-trial/uses/', { params }),
     updateFreeTrialSettings: (data: { enabled?: boolean; minutes?: number; every_days?: number; plan?: number | null }) =>
         api.patch('/billing/free-trial/settings/', data),
     // Message subscribers on one or more channels: their payment reminder, or

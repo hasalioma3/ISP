@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
 import { Gift } from 'lucide-react';
 import { adminAPI } from '../services/api';
+import FreeTrialUses from './FreeTrialUses';
 
 /**
  * Hotspot free trial settings (admin): on/off, how many minutes, how often
@@ -89,6 +90,7 @@ export default function FreeTrialCard({ plans }: { plans: any[] | undefined }) {
                     {save.isPending ? 'Saving...' : 'Save free trial'}
                 </button>
             </div>
+            <FreeTrialUses />
         </div>
     );
 }

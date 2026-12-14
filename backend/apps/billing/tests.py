@@ -455,6 +455,22 @@ class AutoRenewFromBalanceTests(TestCase):
 		self._run()
 		self.assertEqual(self.sub.status, 'expired')
 
+	def test_a_free_or_promo_plan_is_not_renewed(self):
+		# A KES 0 hotspot promo voucher: "the balance covers KES 0" is always true.
+		from decimal import Decimal
+		from apps.billing.models import Transaction
+		BillingPlan.objects.filter(pk=self.plan.pk).update(price=Decimal('0'), is_promo=True)
+		self.customer.account_balance = Decimal('0')
+		self.customer.save()
+		self._run()
+		self.assertEqual(self.sub.status, 'expired')
+		self.assertFalse(Transaction.objects.exists())
+
+	def test_a_promo_plan_with_a_price_is_not_renewed_either(self):
+		BillingPlan.objects.filter(pk=self.plan.pk).update(is_promo=True)
+		self._run()
+		self.assertEqual(self.sub.status, 'expired')
+
 
 class PppoeMidnightExpiryTests(TestCase):
 	"""PPPoE periods end at 23:59:59 Nairobi time; hotspot keeps exact times."""
@@ -568,6 +584,22 @@ class FreeTrialTests(TestCase):
 										  price='50.00', mikrotik_profile='day', duration_value=1, duration_unit='days')
 		sub, credited = apply_subscription(trial.customer, paid)
 		self.assertEqual((sub.pk, sub.plan_id, sub.is_trial, credited), (trial.pk, paid.pk, False, Decimal('0')))
+
+	def test_uses_list_shows_who_and_whether_they_bought(self):
+		from decimal import Decimal
+		from apps.billing.models import Transaction
+		self.claim()
+		self.claim(mac='11:22:33:44:55:66', phone='0799000000')
+		buyer = Customer.objects.get(username='0712345678_EE0F')
+		Transaction.objects.create(customer=buyer, transaction_id='RCPT1', amount=Decimal('20'),
+								   payment_method='mpesa', status='completed')
+		self.client.force_authenticate(Customer.objects.create(username='boss', is_staff=True, is_superuser=True))
+		res = self.client.get('/api/billing/free-trial/uses/')
+		self.assertEqual(res.status_code, 200, res.data)
+		self.assertEqual((res.data['count'], res.data['bought_after']), (2, 1))
+		by_phone = {r['phone_number']: r['bought_after'] for r in res.data['results']}
+		self.assertEqual(by_phone, {'0712345678': True, '0799000000': False})
+		self.assertEqual(self.client.get('/api/billing/free-trial/uses/', {'search': '0799'}).data['count'], 1)
 
 	def test_settings_api(self):
 		admin = Customer.objects.create(username='boss', is_staff=True, is_superuser=True)

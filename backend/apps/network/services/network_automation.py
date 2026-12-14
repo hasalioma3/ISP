@@ -275,6 +275,9 @@ class NetworkAutomation:
                 res2 = mikrotik.disconnect_hotspot_session(username)
                 if customer.hotspot_mac_address:
                     mikrotik.set_hotspot_mac_user(customer.hotspot_mac_address, 'default', disabled=True)
+                    # The MAC login's own cookies too, or the device logs
+                    # straight back in with them.
+                    mikrotik.remove_hotspot_cookie(customer.hotspot_mac_address.upper())
                     mikrotik.disconnect_hotspot_by_mac(customer.hotspot_mac_address)
                 
                 if not res1['success']: results['errors'].append(f"Hotspot Disable: {res1.get('error')}")
