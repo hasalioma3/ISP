@@ -12,6 +12,8 @@ class RouterSerializer(serializers.ModelSerializer):
             'is_online', 'status_checked_at', 'last_seen_at', 'last_error', 'last_health',
             # Changed only through enable/disable_renewal_portal, which set the router up to match.
             'expired_portal_enabled',
+            # Set by enable/disable_management_vlan from what was applied.
+            'mgmt_vlan_subnet',
         ]
         extra_kwargs = {
             'password': {'write_only': True}

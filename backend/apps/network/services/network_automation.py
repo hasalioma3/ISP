@@ -57,7 +57,8 @@ def _pool_networks(ranges):
     return networks
 
 
-def plan_management_vlan(layout, wan_interface, bridge, comment_prefix, preferred_vlan_id=90, extra_allowed=()):
+def plan_management_vlan(layout, wan_interface, bridge, comment_prefix, preferred_vlan_id=90, extra_allowed=(),
+                         taken_elsewhere=()):
     """
     Decide the radio management network from what the router actually has
     configured (layout from MikroTikService.read_network_layout):
@@ -67,11 +68,18 @@ def plan_management_vlan(layout, wan_interface, bridge, comment_prefix, preferre
     - Subnet: the existing management VLAN's, else the first /24 in the
       same /16 as the bridge's own (hotspot) address -- from .90 up, so
       it reads as "next to" the customer subnets -- that overlaps no
-      address, pool or the WAN subnet already on the router.
+      address, pool or the WAN subnet already on the router, nor any
+      other router's management subnet (taken_elsewhere): each site gets
+      its own (10.5.90.0/24, 10.5.91.0/24, ...) so a VPN can route to the
+      radios at every site. An existing subnet that another router turns
+      out to hold too is replaced; the plan's `moved_from` says so.
     - Allowed in (through the WAN port): the WAN interface's current
       network, plus extra_allowed (e.g. a VPN like UniFi Teleport).
     - Blocked: every customer-facing subnet -- the bridge's addresses and
       every IP pool (hotspot, PPPoE, ...).
+    - Staff ports (`port_allowed`): the management port's bridge
+      (management_bridge, ether2) is staff, not customers -- its subnet
+      and pool are let in on that interface instead of being blocked.
 
     Raises ValueError when there's nothing sensible to plan against.
     """
@@ -79,8 +87,23 @@ def plan_management_vlan(layout, wan_interface, bridge, comment_prefix, preferre
         raise ValueError(f"Interface {bridge!r} doesn't exist on this router -- provision it first.")
 
     static_addresses = [a for a in layout['addresses'] if not a['dynamic']]
-    wan_addresses = [a for a in static_addresses if a['interface'] == wan_interface] or \
-        [a for a in layout['addresses'] if a['interface'] == wan_interface]
+    # The WAN port can also carry a customer gateway (a router whose
+    # hotspot was set up on ether1 has "10.5.50.1/23 ISP Billing - Hotspot
+    # gateway" next to its DHCP uplink address). Taking that as the LAN
+    # made the hotspot range *allowed* into the management VLAN and gave a
+    # wrong next hop, so addresses inside a customer pool are skipped;
+    # the old order (static first, then DHCP) only applies to the rest.
+    staff_pools = ('isp-mgmt-pool', 'management_pool')
+    pool_nets = [n for p in layout['pools'] if p['name'] not in staff_pools for n in _pool_networks(p['ranges'])]
+
+    def in_pool(a):
+        net = ipaddress.ip_interface(a['address']).network
+        return any(net.overlaps(p) for p in pool_nets)
+
+    on_wan = [a for a in layout['addresses'] if a['interface'] == wan_interface]
+    uplink = [a for a in on_wan if not in_pool(a)]
+    wan_addresses = [a for a in uplink if not a['dynamic']] or uplink or \
+        [a for a in on_wan if not a['dynamic']] or on_wan
     if not wan_addresses:
         raise ValueError(f"{wan_interface} has no IP address right now (DHCP not bound yet?).")
     wan_if = ipaddress.ip_interface(wan_addresses[0]['address'])
@@ -94,9 +117,14 @@ def plan_management_vlan(layout, wan_interface, bridge, comment_prefix, preferre
     existing = next((v for v in layout['vlans'] if (v['comment'] or '').startswith(comment_prefix)), None)
     mgmt_interface = existing['name'] if existing else None
 
-    used = [lan_subnet] + extra_nets
+    try:
+        other_sites = [ipaddress.ip_network(s, strict=False) for s in taken_elsewhere if s]
+    except ValueError as e:
+        raise ValueError(f'Invalid management subnet recorded on another router: {e}')
+    used = [lan_subnet] + extra_nets + other_sites
     customer = []
     existing_subnet = None
+    port_allowed = []
     for a in static_addresses:
         net = ipaddress.ip_interface(a['address']).network
         if a['interface'] == mgmt_interface:
@@ -105,12 +133,16 @@ def plan_management_vlan(layout, wan_interface, bridge, comment_prefix, preferre
         used.append(net)
         if a['interface'] == bridge:
             customer.append(net)
+        if a['interface'] == NetworkAutomation.MGMT_BRIDGE and \
+                (a['interface'], str(net)) not in port_allowed:
+            port_allowed.append((a['interface'], str(net)))
     for pool in layout['pools']:
         if pool['name'] == 'isp-mgmt-pool':
             continue
         nets = _pool_networks(pool['ranges'])
         used.extend(nets)
-        customer.extend(nets)
+        if pool['name'] != 'management_pool':
+            customer.extend(nets)
 
     if existing:
         vlan_id = int(existing['vlan_id'])
@@ -152,7 +184,9 @@ def plan_management_vlan(layout, wan_interface, bridge, comment_prefix, preferre
         'lan_subnet': str(lan_subnet),
         'allowed': allowed,
         'blocked': blocked,
+        'port_allowed': port_allowed,
         'reused': existing is not None,
+        'moved_from': str(existing_subnet) if existing_subnet is not None and existing_subnet != subnet else None,
     }
 
 
@@ -1662,6 +1696,8 @@ class NetworkAutomation:
                 layout_res['layout'], settings.MIKROTIK_WAN_INTERFACE, settings.MIKROTIK_PROVISION_INTERFACE,
                 self.MGMT_VLAN_COMMENT_PREFIX, settings.MIKROTIK_MGMT_VLAN_ID,
                 extra_allowed=settings.MIKROTIK_MGMT_VLAN_ALLOWED_SUBNETS,
+                taken_elsewhere=list(Router.objects.exclude(pk=router.pk).exclude(mgmt_vlan_subnet='')
+                                     .values_list('mgmt_vlan_subnet', flat=True)),
             )
         except ValueError as e:
             return {'error': str(e)}
@@ -1669,7 +1705,13 @@ class NetworkAutomation:
         result = mikrotik.apply_management_vlan(plan, self.MGMT_VLAN_COMMENT_PREFIX, dns_servers=router.dns_servers)
         if not result.get('success'):
             return {'error': f"Applying management VLAN failed: {result.get('error')}"}
-        return {'success': True, 'plan': plan, 'report': result['report']}
+        router.mgmt_vlan_subnet = plan['subnet']
+        router.save(update_fields=['mgmt_vlan_subnet'])
+        report = list(result['report'])
+        if plan.get('moved_from'):
+            report.insert(0, f"moved from {plan['moved_from']} (another router uses it) to {plan['subnet']}: "
+                             f"radios get new addresses when they renew DHCP, or reboot them")
+        return {'success': True, 'plan': plan, 'report': report}
 
     def disable_management_vlan(self, router, username=None, password=None):
         """Removes exactly what enable_management_vlan created."""
@@ -1684,6 +1726,8 @@ class NetworkAutomation:
         result = mikrotik.remove_management_vlan(self.MGMT_VLAN_COMMENT_PREFIX)
         if not result.get('success'):
             return {'error': result.get('error')}
+        router.mgmt_vlan_subnet = ''
+        router.save(update_fields=['mgmt_vlan_subnet'])
         return {'success': True, 'removed_count': result.get('removed_count', 0)}
 
     def disable_wan_management_access(self, router, username=None, password=None):

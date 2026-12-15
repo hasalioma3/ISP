@@ -90,6 +90,12 @@ class Router(models.Model):
     last_error = models.CharField(max_length=255, blank=True, default='')
     last_health = models.JSONField(blank=True, null=True)
 
+    # The radio management VLAN's subnet on this router ("Enable Radio
+    # Management VLAN"), e.g. 10.5.90.0/24; empty when it isn't set up.
+    # Every router gets its own, so the VPN can route to each site's radios
+    # (plan_management_vlan skips the ones other routers hold).
+    mgmt_vlan_subnet = models.CharField(max_length=18, blank=True, default='')
+
     # Metadata
     location = models.CharField(max_length=200, blank=True)
     notes = models.TextField(blank=True)

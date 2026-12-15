@@ -855,6 +855,16 @@ class MikroTikService:
             connection = self._get_connection()
             api = connection.get_api()
             ip_address = api.get_resource('/ip/address')
+            # Ours on another interface is a leftover from an earlier
+            # provision on a different port (seen: the hotspot gateway on
+            # ether1 as /23 *and* on hotspot_bridge as /24). It answers ARP
+            # for the gateway on the uplink LAN, sends part of the range out
+            # the WAN, and made the management VLAN take it for the LAN.
+            # One address per comment is the rule, so it goes.
+            if comment:
+                for stray in ip_address.get(comment=comment):
+                    if stray.get('id') and stray.get('interface') != interface:
+                        ip_address.remove(id=stray['id'])
             existing = ip_address.get(interface=interface)
             existing = [a for a in existing if a.get('id')]
             if any(a.get('address') == address for a in existing):
@@ -1489,6 +1499,175 @@ class MikroTikService:
     MGMT_POOL_NAME = 'isp-mgmt-pool'
     MGMT_DHCP_NAME = 'isp-mgmt-dhcp'
 
+    @staticmethod
+    def _wireguard_networks(api):
+        """
+        [(interface, subnet)] for each WireGuard interface with an address,
+        e.g. ('hasanet_vpn', '192.168.4.0/24') -- the management VPN the
+        router dials into (frontend/src/content/mikrotik-wireguard-setup.rsc).
+        Staff on that VPN reach the radio management VLAN through this
+        interface, not through the WAN port the LAN/Teleport accepts match,
+        so it needs its own accept. Matching in-interface keeps it safe: a
+        customer can't send traffic in through the tunnel. Empty on RouterOS
+        6 (no WireGuard) or when there is none.
+        """
+        try:
+            names = {w.get('name') for w in api.get_resource('/interface/wireguard').get() if w.get('name')}
+        except Exception:
+            return []
+        if not names:
+            return []
+        # Routes through the tunnel come first: a UniFi client .conf gives
+        # the router a /32 (e.g. 192.168.4.4/32), so the address alone
+        # names only the router itself and staff laptops elsewhere in
+        # 192.168.4.x would never match. The setup script routes the whole
+        # VPN network (and the ISP system's LAN) via the interface, and
+        # those routes are exactly the sources that can arrive through it.
+        # The default route is skipped -- that would accept everything.
+        nets = []
+        try:
+            routes = api.get_resource('/ip/route').get()
+        except Exception:
+            routes = []
+        for route in routes:
+            iface, dst = route.get('gateway'), route.get('dst-address')
+            if iface in names and dst:
+                try:
+                    net = ipaddress.ip_network(dst, strict=False)
+                except ValueError:
+                    continue
+                if net.prefixlen and (iface, str(net)) not in nets:
+                    nets.append((iface, str(net)))
+        for addr in api.get_resource('/ip/address').get():
+            if addr.get('interface') in names and addr.get('address'):
+                try:
+                    net = ipaddress.ip_interface(addr['address']).network
+                except ValueError:
+                    continue
+                covered = any(
+                    i == addr['interface'] and net.subnet_of(ipaddress.ip_network(n))
+                    for i, n in nets
+                )
+                if not covered and (addr['interface'], str(net)) not in nets:
+                    nets.append((addr['interface'], str(net)))
+        return nets
+
+    # Routing table for replies to staff VPN traffic that came in over the
+    # LAN (see _vpn_via_lan). Same name as the manual fix it replaces, so a
+    # router set up by hand is adopted rather than given a second table.
+    MGMT_REPLY_TABLE = 'mgmt-reply'
+    # Comments of that manual fix, cleared when the button takes over.
+    LEGACY_VPN_VIA_LAN_COMMENTS = ('Staff VPN to radios via LAN', 'Staff VPN via LAN')
+
+    @staticmethod
+    def _lan_gateway(api, wan_interface, lan_subnet):
+        """The LAN router's address on the WAN port: the DHCP client's
+        gateway, else a main-table default route's gateway inside the LAN
+        subnet. None when neither is known."""
+        lan = ipaddress.ip_network(lan_subnet, strict=False)
+        try:
+            for client in api.get_resource('/ip/dhcp-client').get():
+                if client.get('interface') == wan_interface and client.get('gateway'):
+                    return client['gateway']
+        except Exception:
+            pass
+        for route in api.get_resource('/ip/route').get():
+            if route.get('dst-address') != '0.0.0.0/0' or route.get('routing-table', 'main') != 'main':
+                continue
+            try:
+                if ipaddress.ip_address(route.get('gateway', '')) in lan:
+                    return route['gateway']
+            except ValueError:
+                continue
+        return None
+
+    def _vpn_via_lan(self, api, plan, comment_prefix, wg_nets):
+        """
+        Staff on the VPN reaching the radios when this router sits on the
+        VPN server's own LAN (UniFi routes 10.5.90.0/24 to this router's LAN
+        address). Their traffic then arrives on the WAN port from 192.168.4.x,
+        but the WireGuard setup routes 192.168.4.0/24 into the tunnel -- the
+        replies went that way, and UniFi drops them (it only accepts the
+        router's own /32 from its tunnel). So connections that came in on
+        the WAN from a VPN network are marked, and their replies (from the
+        radios, and from the router itself) are routed back out the WAN via
+        the LAN router. Traffic through the tunnel is untouched.
+
+        Only for a WAN on a private network: a router on a public address
+        has no LAN router to come back through, and an accept for a private
+        source on a public WAN would only invite spoofing.
+
+        Returns (filter rules to add, report lines).
+        """
+        lan = ipaddress.ip_network(plan['lan_subnet'], strict=False)
+        mgmt = ipaddress.ip_network(plan['subnet'])
+        nets = []
+        for _iface, net in wg_nets:
+            n = ipaddress.ip_network(net)
+            if not n.overlaps(lan) and not n.overlaps(mgmt) and net not in nets:
+                nets.append(net)
+        mangle = api.get_resource('/ip/firewall/mangle')
+        routes = api.get_resource('/ip/route')
+
+        def ours(row):
+            c = row.get('comment') or ''
+            return c.startswith(comment_prefix) or c.startswith(self.LEGACY_VPN_VIA_LAN_COMMENTS)
+        for resource in (mangle, routes):
+            for row in [r for r in resource.get() if r.get('id')]:
+                if ours(row):
+                    resource.remove(id=row['id'])
+        try:
+            rules = api.get_resource('/routing/rule')
+            for row in [r for r in rules.get() if r.get('id')]:
+                if ours(row):
+                    rules.remove(id=row['id'])
+        except Exception:
+            pass
+
+        if not nets or not lan.is_private:
+            return [], []
+        gateway = self._lan_gateway(api, plan['wan_interface'], plan['lan_subnet'])
+        if not gateway:
+            return [], [f"VPN over the LAN not set up: couldn't find the LAN router's address on {plan['wan_interface']}"]
+
+        tables = api.get_resource('/routing/table')
+        table_comment = f'{comment_prefix} (VPN reply table)'
+        existing = [t for t in tables.get(name=self.MGMT_REPLY_TABLE) if t.get('id')]
+        if existing:
+            tables.set(id=existing[0]['id'], comment=table_comment)
+        else:
+            tables.add(name=self.MGMT_REPLY_TABLE, fib='', comment=table_comment)
+        routes.add(**{'dst-address': '0.0.0.0/0', 'gateway': gateway, 'routing-table': self.MGMT_REPLY_TABLE,
+                      'comment': f'{comment_prefix} (VPN replies via LAN)'})
+
+        wan = plan['wan_interface']
+        new_mangle = [
+            {'chain': 'prerouting', 'in-interface': wan, 'src-address': net, 'connection-state': 'new',
+             'action': 'mark-connection', 'new-connection-mark': 'isp-vpn-via-lan', 'passthrough': 'yes',
+             'comment': f'{comment_prefix} [{net}] (VPN via LAN)'}
+            for net in nets
+        ] + [
+            {'chain': 'prerouting', 'in-interface': f'!{wan}', 'connection-mark': 'isp-vpn-via-lan',
+             'action': 'mark-routing', 'new-routing-mark': self.MGMT_REPLY_TABLE, 'passthrough': 'no',
+             'comment': f'{comment_prefix} (VPN via LAN: radio replies)'},
+            {'chain': 'output', 'connection-mark': 'isp-vpn-via-lan',
+             'action': 'mark-routing', 'new-routing-mark': self.MGMT_REPLY_TABLE, 'passthrough': 'no',
+             'comment': f'{comment_prefix} (VPN via LAN: router replies)'},
+        ]
+        # Above anything else in mangle, in this order, so another rule's
+        # passthrough=no can't skip the marks.
+        first = next((r['id'] for r in mangle.get() if r.get('id')), None)
+        for rule in new_mangle:
+            if first:
+                rule['place-before'] = first
+            mangle.add(**rule)
+        filters = [
+            {'chain': 'forward', 'in-interface': wan, 'src-address': net, 'dst-address': plan['subnet'],
+             'action': 'accept', 'comment': f'{comment_prefix} [{net} via {wan}] (VPN over LAN)'}
+            for net in nets
+        ]
+        return filters, [f"VPN over the LAN: {', '.join(nets)} via {wan}, replies back through {gateway}"]
+
     def apply_management_vlan(self, plan, comment_prefix, dns_servers=''):
         """
         Create (or update in place) the radio management network described
@@ -1543,8 +1722,16 @@ class MikroTikService:
 
             filter_rules = api.get_resource('/ip/firewall/filter')
             for rule in [r for r in filter_rules.get() if r.get('id')]:
-                if (rule.get('comment') or '').startswith(comment_prefix):
+                comment = rule.get('comment') or ''
+                if comment.startswith(comment_prefix) or comment.startswith(self.LEGACY_VPN_VIA_LAN_COMMENTS):
                     filter_rules.remove(id=rule['id'])
+
+            wg_nets = self._wireguard_networks(api)
+            try:
+                lan_vpn_filters, lan_vpn_report = self._vpn_via_lan(api, plan, comment_prefix, wg_nets)
+            except Exception as e:
+                # RouterOS 6 has no /routing/table; the VLAN itself still works.
+                lan_vpn_filters, lan_vpn_report = [], [f'VPN over the LAN not set up: {e}']
 
             # Each rule is placed above the current first rule, so the
             # last one added ends up on top: drops go in last, above the
@@ -1561,6 +1748,16 @@ class MikroTikService:
                  'dst-address': plan['subnet'], 'action': 'accept', 'comment': f'{comment_prefix} [{net}] (Access)'}
                 for net in allowed
             ] + [
+                {'chain': 'forward', 'in-interface': iface, 'src-address': net,
+                 'dst-address': plan['subnet'], 'action': 'accept',
+                 'comment': f'{comment_prefix} [{net} via {iface}] (VPN access)'}
+                for iface, net in wg_nets
+            ] + [
+                {'chain': 'forward', 'in-interface': iface, 'src-address': net,
+                 'dst-address': plan['subnet'], 'action': 'accept',
+                 'comment': f'{comment_prefix} [{net} via {iface}] (Staff port)'}
+                for iface, net in plan.get('port_allowed') or []
+            ] + lan_vpn_filters + [
                 {'chain': 'forward', 'src-address': blocked, 'dst-address': plan['subnet'],
                  'action': 'drop', 'comment': f'{comment_prefix} [{blocked}] (Block)'}
                 for blocked in plan['blocked']
@@ -1570,7 +1767,10 @@ class MikroTikService:
                 if current:
                     rule['place-before'] = current[0]['id']
                 filter_rules.add(**rule)
-            report.append(f"reachable from {', '.join(allowed)}")
+            vpn = [f"{net} (VPN, {iface})" for iface, net in wg_nets]
+            ports = [f"{net} ({iface})" for iface, net in plan.get('port_allowed') or []]
+            report.append(f"reachable from {', '.join(list(allowed) + vpn + ports)}")
+            report.extend(lan_vpn_report)
             if plan['blocked']:
                 report.append(f"blocked from customer subnets: {', '.join(plan['blocked'])}")
 
@@ -1591,11 +1791,18 @@ class MikroTikService:
             for lease in [r for r in leases.get(server=self.MGMT_DHCP_NAME) if r.get('id')]:
                 leases.remove(id=lease['id'])
 
-            for path in ['/ip/firewall/filter', '/ip/firewall/nat', '/ip/dhcp-server/network',
-                         '/ip/dhcp-server', '/ip/pool', '/interface/list/member', '/ip/address',
-                         '/interface/vlan']:
+            # Routes before their table; /routing/table is RouterOS 7 only.
+            for path in ['/ip/firewall/filter', '/ip/firewall/mangle', '/ip/firewall/nat', '/ip/route',
+                         '/routing/table', '/ip/dhcp-server/network', '/ip/dhcp-server', '/ip/pool',
+                         '/interface/list/member', '/ip/address', '/interface/vlan']:
+                try:
+                    rows = [r for r in api.get_resource(path).get() if r.get('id')]
+                except Exception:
+                    if path == '/routing/table':
+                        continue
+                    raise
                 resource = api.get_resource(path)
-                for row in [r for r in resource.get() if r.get('id')]:
+                for row in rows:
                     if (row.get('comment') or '').startswith(comment_prefix):
                         resource.remove(id=row['id'])
                         removed += 1

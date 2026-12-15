@@ -527,6 +527,76 @@ class ManagementVlanPlanTests(TestCase):
 		self.assertEqual((plan['vlan_id'], plan['vlan_name'], plan['subnet']), (93, 'mgmt-vlan93', '10.5.95.0/24'))
 		self.assertNotIn('10.5.95.0/24', plan['blocked'])
 
+	def test_each_router_gets_its_own_subnet(self):
+		from apps.network.services.network_automation import plan_management_vlan
+		plan = plan_management_vlan(self._layout(), 'ether1', 'hotspot_bridge', self.PREFIX, 90,
+									taken_elsewhere=['10.5.90.0/24', '10.5.91.0/24'])
+		self.assertEqual(plan['subnet'], '10.5.92.0/24')
+		self.assertIsNone(plan['moved_from'])
+
+	def test_rerun_keeps_its_subnet_unless_another_router_holds_it(self):
+		from apps.network.services.network_automation import plan_management_vlan
+		layout = self._layout(
+			addresses=[{'address': '10.5.90.1/24', 'interface': 'mgmt-vlan90', 'dynamic': False}],
+			vlans=[{'name': 'mgmt-vlan90', 'vlan_id': '90', 'interface': 'hotspot_bridge', 'comment': f'{self.PREFIX} (VLAN)'}],
+		)
+		kept = plan_management_vlan(layout, 'ether1', 'hotspot_bridge', self.PREFIX, 90, taken_elsewhere=['10.5.91.0/24'])
+		self.assertEqual((kept['subnet'], kept['moved_from']), ('10.5.90.0/24', None))
+		moved = plan_management_vlan(layout, 'ether1', 'hotspot_bridge', self.PREFIX, 90, taken_elsewhere=['10.5.90.0/24'])
+		self.assertEqual((moved['subnet'], moved['moved_from']), ('10.5.91.0/24', '10.5.90.0/24'))
+
+	def test_enable_records_the_subnet_and_avoids_other_routers(self):
+		from apps.network.models import Router
+		from apps.network.services.network_automation import network_automation
+		Router.objects.create(name='Site A', ip_address='10.0.0.1', username='u', password='p',
+							  mgmt_vlan_subnet='10.5.90.0/24')
+		b = Router.objects.create(name='Site B', ip_address='10.0.0.2', username='u', password='p')
+		with patch.object(network_automation, 'snapshot_router', return_value={'success': True}), \
+			 patch('apps.network.services.network_automation.MikroTikService') as mt:
+			mt.return_value.read_network_layout.return_value = {'success': True, 'layout': self._layout()}
+			mt.return_value.apply_management_vlan.return_value = {'success': True, 'report': []}
+			result = network_automation.enable_management_vlan(b)
+			self.assertEqual(result['plan']['subnet'], '10.5.91.0/24')
+			b.refresh_from_db()
+			self.assertEqual(b.mgmt_vlan_subnet, '10.5.91.0/24')
+			mt.return_value.remove_management_vlan.return_value = {'success': True, 'removed_count': 9}
+			network_automation.disable_management_vlan(b)
+		b.refresh_from_db()
+		self.assertEqual(b.mgmt_vlan_subnet, '')
+
+	def test_hotspot_gateway_on_the_wan_port_is_not_taken_for_the_lan(self):
+		# Seen on an x86 router: the hotspot gateway sits on ether1 next to
+		# the DHCP uplink. It used to become the "LAN" -- the hotspot range
+		# was allowed into the radios and the next hop was 10.5.50.1.
+		from apps.network.services.network_automation import plan_management_vlan
+		layout = {
+			'interfaces': ['ether1', 'hotspot_bridge'],
+			'addresses': [
+				{'address': '10.5.50.1/23', 'interface': 'ether1', 'dynamic': False},
+				{'address': '192.168.58.19/24', 'interface': 'ether1', 'dynamic': True},
+			],
+			'pools': [{'name': 'hotspot_pool', 'ranges': '10.5.50.2-10.5.51.254'}],
+			'vlans': [],
+		}
+		plan = plan_management_vlan(layout, 'ether1', 'hotspot_bridge', self.PREFIX, 90)
+		self.assertEqual(plan['wan_ip'], '192.168.58.19')
+		self.assertEqual(plan['allowed'], ['192.168.58.0/24'])
+		self.assertIn('10.5.50.0/23', plan['blocked'])
+
+	def test_management_port_is_staff_not_customers(self):
+		# ether2's management_bridge (192.168.89.0/24, management_pool) was
+		# blocked like a customer pool: a laptop on the management port
+		# couldn't reach the radios.
+		layout = self._layout(
+			addresses=[{'address': '192.168.89.1/24', 'interface': 'management_bridge', 'dynamic': False}],
+			pools=[{'name': 'management_pool', 'ranges': '192.168.89.10-192.168.89.254'}],
+		)
+		layout['interfaces'].append('management_bridge')
+		plan = self._plan(layout)
+		self.assertNotIn('192.168.89.0/24', plan['blocked'])
+		self.assertEqual(plan['port_allowed'], [('management_bridge', '192.168.89.0/24')])
+		self.assertNotEqual(plan['subnet'], '192.168.89.0/24')
+
 	def test_errors_without_wan_address_or_bridge(self):
 		from apps.network.services.network_automation import plan_management_vlan
 		layout = self._layout()
@@ -583,6 +653,142 @@ class ManagementVlanApplyTests(TestCase):
 			comment='ISP Billing - Radio Mgmt (VLAN)', name='mgmt-vlan90', **{'vlan-id': '90'},
 			interface='hotspot_bridge', disabled='no',
 		)
+
+
+	def test_wireguard_vpn_subnet_gets_its_own_accept(self):
+		plan = {
+			'vlan_id': 90, 'vlan_name': 'mgmt-vlan90', 'bridge': 'hotspot_bridge', 'wan_interface': 'ether1',
+			'wan_ip': '192.168.56.20', 'subnet': '10.5.90.0/24', 'gateway': '10.5.90.1/24',
+			'pool_range': '10.5.90.100-10.5.90.200', 'lan_subnet': '192.168.56.0/24',
+			'allowed': ['192.168.56.0/24'], 'blocked': ['10.5.50.0/24'], 'reused': False,
+		}
+		resources, filter_rules = {}, []
+
+		def resource(path):
+			if path not in resources:
+				mock = MagicMock()
+				mock.get.return_value = []
+				resources[path] = mock
+			return resources[path]
+		resource('/interface/wireguard').get.return_value = [{'name': 'hasanet_vpn'}]
+		resource('/ip/address').get.return_value = [
+			{'interface': 'hasanet_vpn', 'address': '192.168.4.4/24'},
+			{'interface': 'ether1', 'address': '192.168.56.20/24'},
+		]
+		fr = resource('/ip/firewall/filter')
+		fr.get.side_effect = lambda **kw: [{'id': r['id'], 'comment': r['comment']} for r in filter_rules]
+
+		def add_rule(**rule):
+			rule['id'] = f"*{len(filter_rules)}"
+			pos = next((i for i, r in enumerate(filter_rules) if r['id'] == rule.get('place-before')), len(filter_rules))
+			filter_rules.insert(pos, rule)
+		fr.add.side_effect = add_rule
+		api = MagicMock()
+		api.get_resource.side_effect = resource
+		connection = MagicMock()
+		connection.get_api.return_value = api
+		service = MikroTikService(host='127.0.0.1', username='u', password='p')
+		with patch.object(service, '_get_connection', return_value=connection):
+			result = service.apply_management_vlan(plan, 'ISP Billing - Radio Mgmt')
+
+		self.assertTrue(result['success'], result)
+		vpn = [r for r in filter_rules if r['comment'].endswith('(VPN access)')]
+		self.assertEqual([(r['in-interface'], r['src-address'], r['dst-address']) for r in vpn],
+						 [('hasanet_vpn', '192.168.4.0/24', '10.5.90.0/24')])
+		order = [r['comment'] for r in filter_rules]
+		self.assertLess(order.index('ISP Billing - Radio Mgmt [10.5.50.0/24] (Block)'), order.index(vpn[0]['comment']))
+		self.assertIn('192.168.4.0/24 (VPN, hasanet_vpn)', ' '.join(result['report']))
+
+	def test_vpn_over_the_lan_gets_accept_and_reply_routing(self):
+		# The x86 sits on UniFi's LAN (ether1 192.168.58.19, DHCP gateway
+		# 192.168.58.1); UniFi routes 10.5.90.0/24 to it, so VPN pings come
+		# in on ether1 while 192.168.4.0/24 is routed into the tunnel.
+		# Replies must be marked back out via the LAN, and the hand-typed
+		# fix ("Staff VPN ...") is taken over, not doubled.
+		plan = {
+			'vlan_id': 90, 'vlan_name': 'mgmt-vlan90', 'bridge': 'hotspot_bridge', 'wan_interface': 'ether1',
+			'wan_ip': '192.168.58.19', 'subnet': '10.5.90.0/24', 'gateway': '10.5.90.1/24',
+			'pool_range': '10.5.90.100-10.5.90.200', 'lan_subnet': '192.168.58.0/24',
+			'allowed': ['192.168.58.0/24'], 'blocked': ['10.5.50.0/23'], 'reused': True,
+		}
+		rows = {
+			'/interface/wireguard': [{'name': 'hasanet_vpn'}],
+			'/ip/address': [{'interface': 'hasanet_vpn', 'address': '192.168.4.4/32'}],
+			'/ip/dhcp-client': [{'interface': 'ether1', 'gateway': '192.168.58.1'}],
+			'/ip/route': [
+				{'id': '*r1', 'dst-address': '192.168.4.0/24', 'gateway': 'hasanet_vpn'},
+				{'id': '*r2', 'dst-address': '0.0.0.0/0', 'gateway': '192.168.58.1', 'routing-table': 'mgmt-reply',
+				 'comment': 'Staff VPN via LAN: replies'},
+			],
+			'/ip/firewall/mangle': [{'id': '*m1', 'chain': 'prerouting', 'comment': 'Staff VPN via LAN'}],
+			'/ip/firewall/filter': [{'id': '*f1', 'comment': 'Staff VPN to radios via LAN'}],
+			'/routing/table': [{'id': '*t1', 'name': 'mgmt-reply'}],
+		}
+		resources, added = {}, {}
+
+		def resource(path):
+			if path not in resources:
+				mock = MagicMock()
+				mock.get.side_effect = lambda **kw: [
+					r for r in rows.get(path, []) if all(r.get(k) == v for k, v in kw.items())]
+				mock.add.side_effect = lambda **kw: added.setdefault(path, []).append(kw)
+				mock.remove.side_effect = lambda id: rows.__setitem__(
+					path, [r for r in rows.get(path, []) if r.get('id') != id])
+				resources[path] = mock
+			return resources[path]
+		api = MagicMock()
+		api.get_resource.side_effect = resource
+		connection = MagicMock()
+		connection.get_api.return_value = api
+		service = MikroTikService(host='127.0.0.1', username='u', password='p')
+		with patch.object(service, '_get_connection', return_value=connection):
+			result = service.apply_management_vlan(plan, 'ISP Billing - Radio Mgmt')
+
+		self.assertTrue(result['success'], result)
+		# The hand-typed fix is gone; the tunnel's own route stays.
+		self.assertEqual([r['id'] for r in rows['/ip/route']], ['*r1'])
+		self.assertEqual(rows['/ip/firewall/mangle'], [])
+		self.assertEqual(rows['/ip/firewall/filter'], [])
+		resources['/routing/table'].set.assert_called_once_with(id='*t1', comment='ISP Billing - Radio Mgmt (VPN reply table)')
+		resources['/routing/table'].add.assert_not_called()
+		self.assertEqual([(r['dst-address'], r['gateway'], r['routing-table']) for r in added['/ip/route']],
+						 [('0.0.0.0/0', '192.168.58.1', 'mgmt-reply')])
+		mangle = added['/ip/firewall/mangle']
+		self.assertEqual([(m['chain'], m['action']) for m in mangle],
+						 [('prerouting', 'mark-connection'), ('prerouting', 'mark-routing'), ('output', 'mark-routing')])
+		self.assertEqual((mangle[0]['in-interface'], mangle[0]['src-address']), ('ether1', '192.168.4.0/24'))
+		self.assertEqual(mangle[1]['in-interface'], '!ether1')
+		lan_accept = [f for f in added['/ip/firewall/filter'] if f['comment'].endswith('(VPN over LAN)')]
+		self.assertEqual([(f['in-interface'], f['src-address'], f['dst-address']) for f in lan_accept],
+						 [('ether1', '192.168.4.0/24', '10.5.90.0/24')])
+		self.assertIn('VPN over the LAN: 192.168.4.0/24 via ether1, replies back through 192.168.58.1',
+					  result['report'])
+
+	def test_no_lan_routing_on_a_public_wan(self):
+		api = MagicMock()
+		api.get_resource.return_value.get.return_value = []
+		service = MikroTikService(host='127.0.0.1', username='u', password='p')
+		plan = {'lan_subnet': '197.248.115.0/24', 'subnet': '10.5.90.0/24', 'wan_interface': 'ether1'}
+		self.assertEqual(service._vpn_via_lan(api, plan, 'P', [('hasanet_vpn', '192.168.4.0/24')]), ([], []))
+		api.get_resource.return_value.add.assert_not_called()
+
+	def test_unifi_client_slash32_uses_the_routed_vpn_network(self):
+		# A UniFi client .conf gives the router 192.168.4.4/32; the setup
+		# script routes 192.168.4.0/24 (and the ISP LAN) through the tunnel.
+		# Accepting only the /32 locked out every staff laptop on the VPN.
+		api = MagicMock()
+		data = {
+			'/interface/wireguard': [{'name': 'hasanet_vpn'}],
+			'/ip/address': [{'interface': 'hasanet_vpn', 'address': '192.168.4.4/32'}],
+			'/ip/route': [
+				{'dst-address': '192.168.4.0/24', 'gateway': 'hasanet_vpn'},
+				{'dst-address': '192.168.58.0/24', 'gateway': 'hasanet_vpn'},
+				{'dst-address': '0.0.0.0/0', 'gateway': '192.168.56.1'},
+			],
+		}
+		api.get_resource.side_effect = lambda path: MagicMock(get=MagicMock(return_value=data.get(path, [])))
+		self.assertEqual(MikroTikService._wireguard_networks(api),
+						 [('hasanet_vpn', '192.168.4.0/24'), ('hasanet_vpn', '192.168.58.0/24')])
 
 
 class BackgroundUserSyncTests(TestCase):
@@ -1885,6 +2091,18 @@ class BiggerHotspotNetworkTests(TestCase):
 		with patch.object(service, '_get_connection', return_value=connection):
 			service.add_interface_address('10.5.48.1/22', 'hotspot_bridge', comment='ISP Billing - Hotspot gateway')
 		res['/ip/address'].set.assert_called_once_with(id='*1', address='10.5.48.1/22')
+		res['/ip/address'].add.assert_not_called()
+
+	def test_a_leftover_gateway_on_another_port_is_removed(self):
+		connection, res = self._api({'/ip/address': [
+			{'id': '*1', 'address': '10.5.50.1/23', 'interface': 'ether1', 'comment': 'ISP Billing - Hotspot gateway'},
+			{'id': '*2', 'address': '10.5.50.1/24', 'interface': 'hotspot_bridge', 'comment': 'ISP Billing - Hotspot gateway'},
+			{'id': '*3', 'address': '192.168.58.19/24', 'interface': 'ether1'}]})
+		service = MikroTikService(host='127.0.0.1', username='u', password='p')
+		with patch.object(service, '_get_connection', return_value=connection):
+			self.assertTrue(service.add_interface_address(
+				'10.5.50.1/24', 'hotspot_bridge', comment='ISP Billing - Hotspot gateway')['success'])
+		res['/ip/address'].remove.assert_called_once_with(id='*1')
 		res['/ip/address'].add.assert_not_called()
 
 	def test_the_old_dhcp_network_goes(self):
